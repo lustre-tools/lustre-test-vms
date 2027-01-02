@@ -149,6 +149,13 @@ CASES: dict[str, tuple[int, Setup, list[str]]] = {
         _as_it_is,
         [*TREE, "--zfs-version", "2.4.4", "--zfs-source", "."],
     ),
+    "MDTs on ZFS": (OK, _as_it_is, [*TREE, "--mdt-fstype", "zfs"]),
+    "OSTs on ZFS, in userspace": (
+        OK,
+        _staged,
+        [*TREE, "--userspace-only", "--ost-fstype", "zfs"],
+    ),
+    "the MGT of MDT0": (REFUSED, _as_it_is, [*TREE, "--mgt-fstype", "zfs"]),
     "no such cache": (REFUSED, _as_it_is, [*TREE, "--zfs-arc-max", "most"]),
     "no such e2fsprogs": (REFUSED, _as_it_is, [*TREE, "--e2fsprogs", "x"]),
     "no such OSTs": (REFUSED, _as_it_is, [*TREE, "--ost-count", "-1"]),
@@ -222,6 +229,8 @@ def _of(host: Host, argv: list[str], node: str, capsys: Any) -> dict[str, Any]:
 
 BLOCKS = {
     "fstype",
+    "fstypes",
+    "ip_family",
     "ost_count",
     "ram_osts",
     "ram_ost_size_gb",

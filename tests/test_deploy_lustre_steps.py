@@ -130,9 +130,12 @@ class Deploy:
     def _refresh(self, *a: Any, **kw: Any) -> None:
         self.events.append("refresh")
 
-    def _deploy_to_vm(self, vm: VMInfo, staging: Path, **kw: Any) -> None:
+    def _deploy_to_vm(
+        self, vm: VMInfo, staging: Path, **kw: Any
+    ) -> dict[str, Any]:
         self.events.append("stream")
         self.sent = {"staging": staging, **kw}
+        return {}
 
     def bundle(self) -> Path:
         """A Lustre that `ltvm fetch` unpacked for the VM's kernel."""

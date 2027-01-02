@@ -81,6 +81,12 @@ ssh co1-single 'cd /usr/lib64/lustre/tests && MDSCOUNT=1 bash llmount.sh'
 ssh co1-single 'MDSCOUNT=1 ONLY=42a bash /usr/lib64/lustre/tests/sanity.sh'
 ```
 
+To change them for good, use `--ost-count` and `--fstype` of the deploy.
+An edit of the count or the backends in ltvm's block also works: the next
+mount or deploy uses it, says so in one line, and puts it on record, unless
+you give the option. On a cluster, mount before the next deploy, which
+otherwise writes the block anew, and change the count only with the option.
+
 The rest (devices and sizes) are plain assignments and win over the
 environment. A VM deployed by an older ltvm takes the counts and
 `FSTYPE` from the environment only after its next deploy.

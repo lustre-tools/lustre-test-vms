@@ -66,10 +66,7 @@ _FROM: dict[str, tuple[str, ...]] = {
         "_qemu_ns",
         "_require_root",
     ),
-    "ltvm_pkg.deploy": (
-        "configure_fstype",
-        "retire_stale_zfs",
-    ),
+    "ltvm_pkg.deploy": ("retire_stale_zfs",),
     "ltvm_pkg.image_build": (
         "build_image",
         "build_image_base",

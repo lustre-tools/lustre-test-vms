@@ -239,6 +239,7 @@ class TestDeploy:
             seen["script"] = (
                 staging_arg / _TESTS / "sanity-quota.sh"
             ).read_text()
+            return {}
 
         with (
             patch.object(
@@ -455,6 +456,7 @@ class TestDeployInProgress:
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
         from ltvm_pkg import vm_claim
+        from tests.test_deploy import _make_vm
 
         cluster = ClusterInfo(
             name="co3",
@@ -463,6 +465,8 @@ class TestDeployInProgress:
                 {"name": "co3-c1", "roles": ["client"]},
             ],
         )
+        for node in cluster.get_nodes():
+            _make_vm(name=node.name).save()
         with (
             patch.object(ClusterInfo, "load", return_value=cluster),
             patch.object(

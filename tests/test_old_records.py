@@ -29,8 +29,8 @@ import pytest
 from ltvm_pkg import (
     cluster_failover,
     deploy,
+    local_sh,
     mount_check,
-    vm_cluster,
 )
 from ltvm_pkg.vm_state import ClusterInfo, VMInfo
 from tests.golden_host import LINUX, Host, make_host
@@ -78,8 +78,9 @@ def _guest(argv: list[str]) -> _Answer | None:
             for name, default in (("MDSCOUNT", "1"), ("OSTCOUNT", "2"))
         )
         out = f"targets {' '.join(c[-1] for c in counts)}\n"
-        if vm_cluster.CLUSTER_BLOCK_END in text:
+        if local_sh.BLOCKS[local_sh.CLUSTER] in text:
             out += "cluster\n"
+        out += f"{deploy._FILE_ASKED}\n{text}\n"
     if "ip -o addr show" in command:
         ips = [vm.ip, *filter(None, vm.nic_ips)]
         out += f"{deploy._LNET_ASKED}\n--\n" + "".join(

@@ -1304,9 +1304,9 @@ def vm_target(monkeypatch: pytest.MonkeyPatch) -> suite_run.SuiteTarget:
     disks: list[tuple] = []
     monkeypatch.setattr(
         dp,
-        "configure_test_disks",
-        lambda ip, mdt, ost, disk_size_bytes=0, os_family="rhel", **kw: (
-            disks.append((ip, mdt, ost, disk_size_bytes, os_family)) or ""
+        "write_local_sh",
+        lambda ip, os_family, blocks, **kw: (
+            disks.append((ip, os_family, blocks)) or ""
         ),
     )
     t.disks = disks  # type: ignore[attr-defined]
@@ -1494,9 +1494,12 @@ class TestCmdRun:
             suite_run.vm_claim, "require_all", lambda vms, verb: None
         )
         assert suite_run.cmd_suite_run(_run_args()) == 0
-        assert vm_target.disks == [  # type: ignore[attr-defined]
-            ("10.0.0.5", 2, 4, 3 << 30, "rhel")
-        ]
+        ((ip, family, blocks),) = vm_target.disks  # type: ignore[attr-defined]
+        assert (ip, family) == ("10.0.0.5", "rhel")
+        (text,) = blocks.values()
+        assert "MDSCOUNT=${_ltvm_env_MDSCOUNT:-2}\nMDSSIZE=3145728\n" in text
+        assert "OSTCOUNT=${_ltvm_env_OSTCOUNT:-4}\nOSTSIZE=3145728\n" in text
+        assert "MDSDEV2=/dev/vdc\n" in text and "OSTDEV4=/dev/vdg\n" in text
 
     def test_writes_a_vms_own_lnet_too(
         self, vm_target: suite_run.SuiteTarget, monkeypatch: pytest.MonkeyPatch

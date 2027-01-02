@@ -61,8 +61,10 @@ def test_an_unknown_name_says_what_was_looked_for() -> None:
         load_nodes("v", "cluster")
 
 
-def test_a_vms_record_is_never_saved(sockets: Path) -> None:
+def test_a_vms_record_is_saved_in_its_own_file(sockets: Path) -> None:
     """A v.cluster file would make the VM a cluster's node everywhere."""
-    with pytest.raises(RuntimeError, match="single VM"):
-        load_nodes("v").save()
+    c = load_nodes("v")
+    c.fstype, c.ost_count = "zfs", 4
+    c.save()
     assert ClusterInfo.all_names() == ["c"]
+    assert load_nodes("v") == c

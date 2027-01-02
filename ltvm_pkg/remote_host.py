@@ -267,7 +267,7 @@ def fetch_record(host: str, name: str) -> str:
 
 # What a deploy from this host wrote into the copy; the VM's own host
 # does not know it.
-_DEPLOY_FIELDS = ("last_deploy", "build_path", "kver")
+_DEPLOY_FIELDS = ("last_deploy", "build_path", "kver", "lustre")
 
 
 def mirror_record(host: str, name: str, *, keep_deploy: bool = False) -> None:

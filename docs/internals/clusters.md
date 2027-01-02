@@ -2,7 +2,8 @@
 
 Read this before changing `vm_cluster.py`, `cluster_krb5.py`,
 `cluster_lustre_state.py`, `cli/cluster.py`, or the cfg/local.sh a
-cluster's nodes get (`generate_local_sh`).  Failover pairs and the power
+cluster's nodes get (`local_sh.generate_local_sh`; [deploy.md](deploy.md)
+has what it shares with a single VM's).  Failover pairs and the power
 service are in [failover.md](failover.md), the parser traps of `cluster
 exec` in [cli.md](cli.md), and IPv6 NIDs in [docs/IPV6.md](../IPV6.md).
 
@@ -106,11 +107,11 @@ image file with `debugfs rdump` into `<state>/image-scripts/<hash>/`
 
 ## Backends per target kind
 
-`cluster deploy --fstype` is every target's; `--mdt-fstype`,
-`--ost-fstype` and `--mgt-fstype` name another for those targets
-(`--fstype ldiskfs --ost-fstype zfs`; `_backends`). They become the
-framework's MDSFSTYPE, OSTFSTYPE and MGSFSTYPE in the cluster block, are
-kept in the cluster record (`fstypes`) and by later deploys, and go when
+`--fstype`, of `cluster deploy` and `deploy-lustre`, is every target's;
+`--mdt-fstype`, `--ost-fstype` and `--mgt-fstype` name another for those
+targets (`--fstype ldiskfs --ost-fstype zfs`; `_backends`). They become the
+framework's MDSFSTYPE, OSTFSTYPE and MGSFSTYPE in cfg/local.sh, are
+kept in the record (`fstypes`) and by later deploys, and go when
 one gives `--fstype` or `--zfs`.  ZFS is shipped when any target is on
 it.  FSTYPE in a job's environment still wins, for all of them.  `wbcfs`
 is Lustre's experimental in-memory OSD: it uses no disk, a target is

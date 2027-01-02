@@ -336,13 +336,11 @@ def validate(doc: Record) -> list[Record]:
         b["lustre"]["kind"] != "image" for b in builds.values()
     ):
         raise ValueError("an unconfigured setup cannot request a deployment")
-    if single and any(
-        fs.get(k) for k in ("backends", "ip_family", "mdt_placement")
-    ):
+    if single and fs.get("mdt_placement"):
         raise ValueError("cluster filesystem options on a VM")
     if all(b["lustre"]["kind"] == "image" for b in builds.values()):
         if fs["backend"] != "ldiskfs" or fs.get("backends"):
             raise ValueError("image Lustre requires ldiskfs")
-        if single and fs.get("ost_count"):
-            raise ValueError("image VM cannot override OST count")
+        if single and (fs.get("ost_count") or fs.get("ip_family")):
+            raise ValueError("image VM cannot override OST count or NIDs")
     return nodes

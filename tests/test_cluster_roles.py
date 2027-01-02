@@ -226,7 +226,7 @@ class TestDeployBackends:
         cluster = _cluster(_ops(spec).create_argv("v", "s"))
         cluster.fstype, cluster.fstypes = "ldiskfs", {"ost": "zfs"}
         ns = argparse.Namespace(**args)
-        return vm_cluster._backends(ns, cluster, fstype, "rhel")
+        return vm_cluster._backends(ns, cluster, fstype)
 
     def test_a_plain_deploy_keeps_them(self) -> None:
         assert self._get() == ("ldiskfs", {"ost": "zfs"})

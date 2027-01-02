@@ -1970,13 +1970,7 @@ def start(t: SuiteTarget, run_id: str, suite: str, options: RunOptions) -> None:
     if options.timewarp and options.fork_mount is None:
         from . import deploy
 
-        layout = deploy.test_disks_script(
-            exec_vm.mdt_disks, exec_vm.ost_disks, exec_vm.disk_size, os_family
-        )
-        if deploy.uses_own_lnet(exec_vm):
-            r = _ssh(t.exec_node, deploy.lnet_probe(os_family))
-            lnet = deploy.lnet_script(r.stdout, os_family, required=False)
-            layout += f"\n{lnet}"
+        layout = deploy.layout_script(exec_vm, os_family)
     elif not options.timewarp and options.fork_mount is None:
         _ensure_layout(t, exec_vm, os_family, libdir)
     if t.kind == "cluster":

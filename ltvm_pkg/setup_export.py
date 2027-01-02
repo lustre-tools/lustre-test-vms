@@ -30,7 +30,13 @@ from .setup_source import (
     tree_hash,
 )
 from .vm_net import run_ssh
-from .vm_state import ClusterInfo, ClusterNode, ClusterNotFound, VMInfo
+from .vm_state import (
+    ClusterInfo,
+    ClusterNode,
+    ClusterNotFound,
+    VMInfo,
+    one_node,
+)
 
 MIB = 1024 * 1024
 
@@ -251,10 +257,18 @@ def describe(
         if mount is None and (not cluster or member.is_client):
             seen_mounts.add(mounted(vm))
         if not cluster:
+            has = one_node(vm)
             fs.update(
-                backend=dep.get("backend", "ldiskfs"),
-                ost_count=dep.get("ost_count", 0),
+                backend=has.fstype or dep.get("backend", "ldiskfs"),
+                ost_count=has.ost_count
+                if has.fstype
+                else dep.get("ost_count", 0),
             )
+            # Only if set, as an older ltvm refuses them for a VM.
+            if has.fstypes:
+                fs["backends"] = has.fstypes
+            if has.ip_family == "ipv6":
+                fs["ip_family"] = has.ip_family
     if len(seen_mounts) > 1:
         raise ValueError(
             "clients disagree about mount state, use --mount or --no-mount"

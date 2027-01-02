@@ -27,6 +27,7 @@ import pytest
 
 from ltvm_pkg import (
     build_budget,
+    deploy,
     host_setup,
     module_build,
     paths,
@@ -446,6 +447,8 @@ def test_launch_and_interrupt(
     ko.write_bytes(b"module")
     monkeypatch.setattr(timewarp, "check_guest", lambda vm: None)
     monkeypatch.setattr(timewarp_module, "build", lambda vm: ko)
+    asked = subprocess.CompletedProcess([], 0, "", "")
+    monkeypatch.setattr(deploy, "run_ssh", lambda *a, **kw: asked)
     previous = signal.getsignal(signal.SIGTERM)
 
     def interrupt(*args: Any, **kwargs: Any) -> None:
@@ -2666,15 +2669,19 @@ def test_timewarp_writes_a_vms_own_lnet(
     monkeypatch.setattr(vm_commands, "_os_family_for_vm", lambda *args: "rhel")
     monkeypatch.setattr(timewarp, "check_guest", lambda machine: None)
     monkeypatch.setattr(timewarp, "payload", lambda machine, script: script)
-    said = "o2ib0(eth0)\n--\n2: eth0    inet 10.0.0.9/24 scope global\n"
+    said = (
+        f"{deploy._FILE_ASKED}\n\n{deploy._LNET_ASKED}\n"
+        "o2ib0(eth0)\n--\n2: eth0    inet 10.0.0.9/24 scope global\n"
+    )
     scripts = []
 
-    def ssh(node: str, command: str, **kw: Any) -> Any:
+    def ssh(node: str, command: str, *a: Any, **kw: Any) -> Any:
         scripts.append(kw.get("stdin") or "")
         out = said if "lnet.conf" in command else "boot\n"
         return subprocess.CompletedProcess([], 0, out, "")
 
     monkeypatch.setattr(suite_run, "_ssh", ssh)
+    monkeypatch.setattr(deploy, "run_ssh", ssh)
     suite_run.start.__wrapped__(
         suite_run.SuiteTarget("vm", "vm", "vm", ["vm"]),
         "sanity-20260101-000000",
@@ -3250,14 +3257,15 @@ def test_unmarked_stage_name_is_ordinary(tmp_path: Path) -> None:
 def test_disk_timeout_names_the_disk_script(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from ltvm_pkg import deploy, vm_net
+    from ltvm_pkg import vm_net
 
     def timeout(ip: str, command: str, **kwargs: Any) -> None:
         raise vm_net.SshTimeout(ip, command, 5)
 
     monkeypatch.setattr(deploy, "run_ssh", timeout)
+    vm = suite_run.VMInfo("vm", "192.0.2.1", mdt_disks=1, ost_disks=1)
     with pytest.raises(vm_net.SshTimeout) as e:
-        deploy.configure_test_disks("192.0.2.1", 1, 1, before=timewarp.NOT_ON)
+        deploy.configure_vm(vm, "rhel", before=timewarp.NOT_ON)
     assert "/run/ltvm-timewarp" not in str(e.value)
     assert "VM disk configuration" in str(e.value)
 

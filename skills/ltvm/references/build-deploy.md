@@ -88,6 +88,9 @@ too; `--fstype zfs` with `--userspace-only` pins ZFS on a VM that has it.
 `ltvm suite queue` gives sanity-ec its 8 OSTs by itself: its jobs run
 on a copy of their shape with 8 OST disks (`single-osts8`).
 
+`--mdt-fstype`, `--ost-fstype` and `--mgt-fstype` put those targets on
+another backend than `--fstype`, on a VM or a cluster.
+
 ## ZFS
 
 ```bash

@@ -1086,13 +1086,20 @@ def freeze(
         manifest = {
             "key": key,
             "boot_args": boot_args,
-            # A fork starts with timewarp off: what makes it decides.
+            # A fork starts with timewarp off: what makes it decides.  Its
+            # guest is asked for the last deploy's settings: an older ltvm
+            # reads this file too, to see which images and templates are in
+            # use, and takes no field that it does not know.
             "sources": [
-                {k: v for k, v in asdict(vm).items() if k != "timewarp"}
+                {
+                    k: v
+                    for k, v in asdict(vm).items()
+                    if k not in ("timewarp", "lustre")
+                }
                 for vm in vms
             ],
             "budgets": budgets,
-            "cluster": asdict(cluster) if cluster else None,
+            "cluster": cluster.record() if cluster else None,
             "mount_base": mount_base,
             "seconds": elapsed,
             "files": sorted(

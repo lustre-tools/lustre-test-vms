@@ -29,6 +29,7 @@ import pytest
 
 import ltvm_pkg
 from ltvm_pkg import (
+    local_sh,
     lustre_deploy,
     lustre_mount,
     mount_check,
@@ -150,7 +151,8 @@ def _transcript(
     if mark:
         before, free, config = config.partition(suite_run.active_run_check())
         assert free and not before
-        assert bool(config) is (node == "v")
+        assert (local_sh.DISKS in config) is (node == "v")
+        assert config.endswith("( ")
         g.sent[look] = (node, mark + rest, limit)
     return {
         "rc": rc,
@@ -282,8 +284,9 @@ def test_an_import_lets_go_before_it_mounts(
             return True
         return False
 
-    def deploy_to_vm(vm: Any, *a: Any, **kw: Any) -> None:
+    def deploy_to_vm(vm: Any, *a: Any, **kw: Any) -> dict[str, Any]:
         assert busy("deploy")
+        return {}
 
     def run(cmd: list[str], **kw: Any) -> None:
         assert not busy(cmd[-2])
@@ -316,8 +319,7 @@ SCRIPTS = re.compile(
 # is no docstring and no option's help, and why.
 CFG = "cfg/local.sh"
 MAY_NAME = {
-    ("deploy.py", CFG): "writes a VM's blocks",
-    ("vm_cluster.py", CFG): "writes a cluster's block",
+    ("local_sh.py", CFG): "makes the blocks of a VM's and of a cluster's",
     ("ltsh_preflight.py", CFG): "one run's line, added in the guest",
     ("random_order.py", CFG): "one run's line, added in the guest",
     ("suite_trim.py", CFG): "one run's line, added in the guest",

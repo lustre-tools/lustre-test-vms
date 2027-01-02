@@ -590,10 +590,10 @@ class Host:
         monkeypatch.setattr(ms, "_qemu_img", self.qemu_img)
         self.deployed: dict[str, tuple] = {}
 
-        def deploy(
-            vm: VMInfo, epoch: int, path: str, kver: str, setup_source: str
-        ) -> None:
-            self.deployed[vm.name] = (epoch, path, kver, setup_source)
+        def deploy(vm: VMInfo, *what: Any) -> None:
+            *deployed, settings = what
+            assert not settings
+            self.deployed[vm.name] = tuple(deployed)
 
         monkeypatch.setattr(VMInfo, "update_deploy", deploy)
 

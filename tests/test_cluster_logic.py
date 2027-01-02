@@ -15,11 +15,12 @@ import pytest
 from ltvm_pkg import (
     deploy,
     deploy_options,
+    local_sh,
     lustre_deploy,
     node_state,
     vm_cluster,
 )
-from ltvm_pkg.deploy import ENV_SAVE_BEGIN, ENV_SAVE_END
+from ltvm_pkg.local_sh import ENV_SAVE_BEGIN, ENV_SAVE_END, OstPlan
 from ltvm_pkg.target_config import TARGETS_DIR
 from ltvm_pkg.vm_state import ClusterInfo, ClusterNode, VMInfo
 from tests.cluster_nodes import FakeNodes
@@ -475,7 +476,7 @@ class TestOstCount:
 
     def _plan(
         self, c: ClusterInfo, count: int, space: dict[str, int], **kw
-    ) -> tuple[vm_cluster.OstFilePlan | None, list]:
+    ) -> tuple[OstPlan | None, list]:
         ips = {n.name: n.ip for n in c.get_nodes()}
         by_ip = {ips[name]: kb for name, kb in space.items()}
         calls: list = []
@@ -521,8 +522,8 @@ class TestOstCount:
         assert plan is not None
         assert plan.size_kb == 300 * 1024
 
-    def test_too_little_space_dies(self) -> None:
-        with pytest.raises(SystemExit):
+    def test_too_little_space_is_refused(self) -> None:
+        with pytest.raises(RuntimeError, match="--root-size"):
             self._plan(self._two_oss(), 8, {"co2-oss1": 16 << 20})
 
     def test_within_the_disks_only_prunes(self) -> None:
@@ -531,20 +532,18 @@ class TestOstCount:
         assert all(keep == [] and prune for _, keep, prune in calls)
         assert len(calls) == 2
 
-    def test_no_oss_dies(self) -> None:
+    def test_no_oss_is_refused(self) -> None:
         c = _cluster(("co2-mds", ["mgs", "mds"], 1, 0, "10.0.0.10"))
-        with pytest.raises(SystemExit):
+        with pytest.raises(RuntimeError, match="no OSS node"):
             self._plan(c, 4, {})
 
     def test_local_sh_names_the_files_and_their_hosts(self) -> None:
-        plan = vm_cluster.OstFilePlan(
-            hosts={4: "co2-oss1", 5: "co2-oss2"}, size_kb=300 * 1024
-        )
+        plan = OstPlan(hosts={4: "co2-oss1", 5: "co2-oss2"}, size_kb=300 * 1024)
         text = vm_cluster.generate_local_sh(
             self._two_oss(),
             disk_sizes={"co2-oss1": 500 << 20, "co2-oss2": 500 << 20},
             ost_count=5,
-            ost_files=plan,
+            plan=plan,
         )
         assert "OSTCOUNT=${_ltvm_env_OSTCOUNT:-5}" in text
         assert f"OSTSIZE={300 * 1024}" in text
@@ -794,21 +793,22 @@ class TestClusterBlockKeepsTheStockLocalSh:
             ("co2-client", ["client"], 0, 0, "10.0.0.12"),
         )
 
-    def _write(self, cfg: Path, local_sh: str) -> None:
+    def _write(self, cfg: Path, block: str) -> None:
         """Run the script _write_cluster_local_sh sends, against ``cfg``."""
         done = subprocess.CompletedProcess([], 0, "", "")
-        with patch.object(vm_cluster, "run_ssh", return_value=done) as ssh:
+        with patch.object(deploy, "run_ssh", return_value=done) as ssh:
             vm_cluster._write_cluster_local_sh(
-                "co2-oss", "10.0.0.11", local_sh, []
+                "co2-oss", "10.0.0.11", block, "rhel"
             )
-        assert ssh.call_args.kwargs["stdin"] == local_sh
         script = (
             ssh.call_args.args[1]
             .replace("/usr/lib64/lustre/tests/cfg/local.sh", str(cfg))
             .replace("/usr/lib64/lustre/tests/cfg", str(cfg.parent))
         )
         subprocess.run(
-            ["bash", "-c", script], input=local_sh, text=True, check=True
+            ["bash", "-c", script],
+            check=True,
+            capture_output=True,
         )
 
     def _source(
@@ -1194,14 +1194,10 @@ class TestClusterJsonOutput:
         assert vm_cluster._node_state("whatever") == "corrupt"
 
 
-# Taken before conftest's autouse patch replaces it for every test.
-_DEPLOYED_FSTYPE = vm_cluster._deployed_fstype
-
-
 class TestDeployedFstype:
     """The backend of a cluster deployed before its record kept one."""
 
-    def _ask(self, local_sh: str) -> str | None:
+    def _ask(self, text: str) -> str:
         cluster = ClusterInfo(
             name="co3", nodes=[{"name": "co3-c1", "roles": ["client"]}]
         )
@@ -1213,17 +1209,20 @@ class TestDeployedFstype:
             ),
             patch(
                 "ltvm_pkg.deploy.run_ssh",
-                return_value=MagicMock(returncode=0, stdout=local_sh),
+                return_value=MagicMock(returncode=0, stdout=text),
             ) as ssh,
+            # conftest stubs it.
+            patch.object(lustre_deploy, "read_local_sh", deploy.read_local_sh),
         ):
-            got = _DEPLOYED_FSTYPE(cluster, "rhel")
+            options = deploy_options.given(argparse.Namespace())
+            lustre_deploy.learn(cluster, "rhel", options)
         assert ssh.call_args.args[0] == "10.0.0.9"
-        return got
+        return cluster.fstype
 
     def _block(self, line: str) -> str:
         return (
-            f"FSTYPE=${{FSTYPE:-ldiskfs}}\n{vm_cluster.CLUSTER_BLOCK_BEGIN} "
-            f"---\n{line}\n{vm_cluster.CLUSTER_BLOCK_END} ---\n"
+            f"FSTYPE=${{FSTYPE:-ldiskfs}}\n{local_sh.CLUSTER} "
+            f"---\n{line}\n{local_sh.BLOCKS[local_sh.CLUSTER]} ---\n"
         )
 
     def test_old_pinned_form(self) -> None:
@@ -1234,7 +1233,7 @@ class TestDeployedFstype:
         assert self._ask(self._block(line)) == "ldiskfs"
 
     def test_no_block_is_unknown(self) -> None:
-        assert self._ask("FSTYPE=${FSTYPE:-zfs}\n") is None
+        assert self._ask("FSTYPE=${FSTYPE:-zfs}\n") == ""
 
 
 _ENSURE_PDSH = vm_cluster._ensure_pdsh

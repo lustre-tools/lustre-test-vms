@@ -678,6 +678,10 @@ class VMInfo:
     last_deploy: int = 0  # epoch seconds when last deploy ran
     build_path: str = ""  # Lustre build tree last deployed
     setup_source: str = ""
+    # The SETTINGS that the last deploy left, and under "deploy" its
+    # last_deploy: an older ltvm's deploy changes only that one, and then
+    # these are out of date and the guest's cfg/local.sh says (load_nodes).
+    lustre: dict[str, Any] = field(default_factory=dict)
     kver: str = ""  # kernel version running in the VM
     base_image: str = ""  # base image name (e.g. rocky9-base.ext4)
     # Size and mtime of the image file at create time (image_store); a
@@ -1070,6 +1074,7 @@ class VMInfo:
             f"{whpx_state.dump(self.backend_state)}"
             + (f"REMOTE_HOST={self.remote_host}\n" if self.remote_host else "")
             + ("TIMEWARP=1\n" if self.timewarp else "")
+            + (f"LUSTRE={json.dumps(self.lustre)}\n" if self.lustre else "")
         )
         if self.remote_host:
             self.info_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1161,9 +1166,15 @@ class VMInfo:
         self._update_field("LAST_BOOT", epoch)
 
     def update_deploy(
-        self, epoch: int, build_path: str, kver: str, setup_source: str = ""
+        self,
+        epoch: int,
+        build_path: str,
+        kver: str,
+        setup_source: str = "",
+        lustre: dict[str, Any] | None = None,
     ) -> None:
-        """Record a deploy.  Never prompts for a password.
+        """Record a deploy, and the settings (*lustre*) that it left on a
+        single VM.  Never prompts for a password.
 
         deploy-lustre and cluster deploy are unprivileged commands, and
         this bookkeeping is the only reason they write into SOCKETS at
@@ -1177,15 +1188,24 @@ class VMInfo:
         self.build_path = build_path
         self.setup_source = setup_source
         self.kver = kver
-        self._update_fields(
-            {
-                "LAST_DEPLOY": epoch,
-                "BUILD_PATH": build_path,
-                "KVER": kver,
-                "SETUP_SOURCE": setup_source,
-            },
-            noninteractive=True,
-        )
+        fields = {
+            "LAST_DEPLOY": epoch,
+            "BUILD_PATH": build_path,
+            "KVER": kver,
+            "SETUP_SOURCE": setup_source,
+        }
+        self.update_lustre(lustre or {}, fields)
+
+    def update_lustre(
+        self, settings: dict[str, Any], fields: dict[str, Any] | None = None
+    ) -> None:
+        """Record what the last deploy set, {} for unknown, and *fields*
+        with it.  Never prompts for a password."""
+        had = self.lustre
+        self.lustre = settings and {"deploy": self.last_deploy, **settings}
+        line = json.dumps(self.lustre) if self.lustre else ""
+        fields = {**(fields or {}), **({"LUSTRE": line} if had or line else {})}
+        self._update_fields(fields, noninteractive=True)
 
     @staticmethod
     def load(name: str, *, sockets: Path | None = None) -> VMInfo:
@@ -1265,6 +1285,7 @@ class VMInfo:
             last_deploy=_int("LAST_DEPLOY", 0),
             build_path=vals.get("BUILD_PATH", ""),
             setup_source=vals.get("SETUP_SOURCE", ""),
+            lustre=_lustre_record(vals.get("LUSTRE", "")),
             kver=vals.get("KVER", ""),
             base_image=vals.get("BASE_IMAGE", ""),
             image_id=vals.get("IMAGE_ID", ""),
@@ -1487,6 +1508,38 @@ class ClusterNode:
         return "client" in self.roles
 
 
+# What a deploy sets and a record keeps, by ClusterInfo's fields.
+SETTINGS = (
+    "ip_family",
+    "ost_count",
+    "fstype",
+    "fstypes",
+    "mdt_placement",
+)
+
+
+def _settings(data: dict[str, Any]) -> dict[str, Any]:
+    """SETTINGS in *data*, a record's, with the defaults of what it has not."""
+    return {
+        "ip_family": str(data.get("ip_family") or ""),
+        "ost_count": int(data.get("ost_count") or 0),
+        "fstype": str(data.get("fstype") or ""),
+        "fstypes": dict(data.get("fstypes") or {}),
+        "mdt_placement": str(data.get("mdt_placement") or ""),
+    }
+
+
+def _lustre_record(text: str) -> dict[str, Any]:
+    """The LUSTRE line of a VM's record, {} for one that is no use: the
+    guest is read then, as for a record without the line."""
+    try:
+        data = json.loads(text)
+        _settings(data)
+    except (ValueError, TypeError, AttributeError):
+        return {}
+    return dict(data)
+
+
 @dataclass
 class ClusterInfo:
     name: str
@@ -1521,7 +1574,24 @@ class ClusterInfo:
     def path(self) -> Path:
         return SOCKETS / f"{self.name}.cluster"
 
-    def save(self) -> None:
+    def settings(self) -> dict[str, Any]:
+        """SETTINGS, without those at their default."""
+        return {k: v for k in SETTINGS if (v := getattr(self, k))}
+
+    def set(self, settings: dict[str, Any]) -> None:
+        """Have these SETTINGS, and the defaults of the rest."""
+        vars(self).update(_settings(settings))
+
+    def record(self) -> dict[str, Any]:
+        """What the .cluster file holds, and ClusterInfo() takes."""
+        return {
+            "name": self.name,
+            "nodes": self.nodes,
+            "owner_id": self.owner_id,
+            **self.settings(),
+        }
+
+    def save(self, *, noninteractive: bool = False) -> None:
         # Atomic write via tempfile + rename so a SIGKILL or disk-full
         # mid-write cannot leave a half-written .cluster file (which
         # would fail JSON parse on the next load).
@@ -1529,23 +1599,8 @@ class ClusterInfo:
             from .vm_owner import validate_owner_id
 
             validate_owner_id(self.owner_id)
-        data: dict[str, Any] = {
-            "name": self.name,
-            "nodes": self.nodes,
-            "owner_id": self.owner_id,
-        }
-        if self.ip_family:
-            data["ip_family"] = self.ip_family
-        if self.ost_count:
-            data["ost_count"] = self.ost_count
-        if self.fstype:
-            data["fstype"] = self.fstype
-        if self.fstypes:
-            data["fstypes"] = self.fstypes
-        if self.mdt_placement:
-            data["mdt_placement"] = self.mdt_placement
-        text = json.dumps(data, indent=2) + "\n"
-        _atomic_write(self.path, text)
+        text = json.dumps(self.record(), indent=2) + "\n"
+        _atomic_write(self.path, text, noninteractive=noninteractive)
 
     @staticmethod
     def load(name: str) -> ClusterInfo:
@@ -1562,11 +1617,7 @@ class ClusterInfo:
                 name=data.get("name", name),
                 nodes=data["nodes"],
                 owner_id=data.get("owner_id"),
-                ip_family=data.get("ip_family", ""),
-                ost_count=int(data.get("ost_count", 0) or 0),
-                fstype=str(data.get("fstype", "") or ""),
-                fstypes=dict(data.get("fstypes") or {}),
-                mdt_placement=str(data.get("mdt_placement", "") or ""),
+                **_settings(data),
             )
         except (ValueError, TypeError, OSError) as e:
             # A truncated, hand-edited or newer file: an error that says
@@ -1680,8 +1731,23 @@ class _OneNode(ClusterInfo):
     single = True
     command = "ltvm"
 
-    def save(self) -> None:
-        raise RuntimeError(f"{self.name} is a single VM, not a cluster")
+    def save(self, *, noninteractive: bool = True) -> None:
+        """Save the settings, the rest being the VM's own."""
+        VMInfo.load(self.name).update_lustre(self.settings())
+
+
+def one_node(vm: VMInfo) -> ClusterInfo:
+    """*vm* as a cluster of one node that holds every role, with the
+    settings of its last deploy if its record has them."""
+    node = {
+        "name": vm.name,
+        "roles": ["mgs", "mds", "oss", "client"],
+        "mdt_disks": vm.mdt_disks,
+        "ost_disks": vm.ost_disks,
+        "ip": vm.ip,
+    }
+    known = vm.lustre if vm.lustre.get("deploy") == vm.last_deploy else {}
+    return _OneNode(vm.name, [node], vm.owner_id, **_settings(known))
 
 
 def clusters_of_vms() -> dict[str, str]:
@@ -1735,12 +1801,13 @@ def load_nodes(name: str, *kinds: str) -> ClusterInfo:
 
     Code that works on a cluster's nodes then does the same for a VM: to
     it, a VM is a cluster of one node that holds every role.  That record
-    is made here from the VM's own, and cannot be saved.  Use it for which
-    nodes there are, their roles and their disks.
+    is made from the VM's own (one_node), which keeps the settings of its
+    last deploy in one line.
 
-    It has none of the settings that `cluster deploy` records (the OST
-    count, the backends, the address family, the MDT placement): a VM
-    keeps those it has in its cfg/local.sh.
+    The line goes with the last deploy or has no say.  A VM made before
+    there was one, deployed by an ltvm that does not know it, or whose
+    root disk went back to a snapshot has no settings here, and its
+    cfg/local.sh says (local_sh.take_over).
 
     *kinds* ("vm", "cluster") are what it may be, in the order to look: a
     cluster first unless they say.  Raises ClusterNotFound if it may only
@@ -1760,10 +1827,4 @@ def load_nodes(name: str, *kinds: str) -> ClusterInfo:
             with contextlib.suppress(ClusterNotFound):
                 return load_nodes(name, other)
         raise
-    node = {
-        "name": vm.name,
-        "roles": ["mgs", "mds", "oss", "client"],
-        "mdt_disks": vm.mdt_disks,
-        "ost_disks": vm.ost_disks,
-    }
-    return _OneNode(name=vm.name, nodes=[node], owner_id=vm.owner_id)
+    return one_node(vm)

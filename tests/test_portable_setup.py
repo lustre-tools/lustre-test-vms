@@ -113,6 +113,40 @@ def test_vm_round_trip(
         imp.plan(doc, vm.name)
 
 
+def test_a_vms_last_deploy_comes_along(vm: VMInfo) -> None:
+    """From the record, or from what an older ltvm's deploy left."""
+    now = {"ip_family": "ipv4", "fstype": "ldiskfs", "ost_count": 5}
+    vm.update_deploy(42, "/b", vm.kver, "", now)
+    fs = export.describe(vm.name)["filesystem"]
+    assert (fs["backend"], fs["ost_count"]) == ("ldiskfs", 5)
+    # An older ltvm refuses a VM's description with either of these.
+    assert not {"backends", "ip_family"} & fs.keys()
+
+    vm.update_deploy(
+        42,
+        "/b",
+        vm.kver,
+        "",
+        {**now, "fstypes": {"mdt": "zfs"}, "ip_family": "ipv6"},
+    )
+    command = imp.plan(export.describe(vm.name), "co9-new").after[0]
+    args = ltvm.build_parser().parse_args(command)
+    assert (args.ost_count, args.fstype, args.mdt_fstype, args.ip_family) == (
+        5,
+        "ldiskfs",
+        "zfs",
+        "ipv6",
+    )
+
+    source = json.loads(vm.setup_source or "{}")
+    lustre = {"kind": "build", "source": src.ATTACHMENT}
+    source |= {"lustre": lustre, "backend": "zfs", "ost_count": 4}
+    vm._update_fields({"LAST_DEPLOY": 43, "SETUP_SOURCE": json.dumps(source)})
+    fs = export.describe(vm.name)["filesystem"]
+    assert (fs["backend"], fs["ost_count"]) == ("zfs", 4)
+    assert "backends" not in fs
+
+
 def test_paste_ends_at_close_brace(monkeypatch: pytest.MonkeyPatch) -> None:
     data = {"quote": 'a } " {', "array": [1, 2]}
     stream = io.StringIO(json.dumps(data, indent=2) + "\nco9-new\n")

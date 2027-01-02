@@ -499,7 +499,9 @@ def _deploy(
     if made.single:
         own = {
             "fstype": fs["backend"],
+            "fstypes": fs.get("backends"),
             "ost_count": fs.get("ost_count", 0),
+            "ip_family": fs.get("ip_family"),
             "lnet": True,
             "lnet_required": fs["mounted"],
         }
@@ -520,7 +522,7 @@ def _deploy(
                     else "",
                 )
             )
-            record(s, source)
+            record(made, s, source)
         if not made.single:
             ip = fs.get("ip_family", "ipv4")
             vm_cluster._configure_cluster(

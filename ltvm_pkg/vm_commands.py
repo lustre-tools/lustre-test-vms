@@ -3383,6 +3383,10 @@ def _change_root_disk(
             if r.returncode != 0:
                 why = (r.stderr or "").strip() or "qemu-img failed"
                 raise RuntimeError(f"{verb} failed: {why}")
+            if flag == "-a":
+                # Its cfg/local.sh is the snapshot's again.
+                with suppress(PermissionError):
+                    vm.update_lustre({})
     print(done)
 
 

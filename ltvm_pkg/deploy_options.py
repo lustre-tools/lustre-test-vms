@@ -13,8 +13,8 @@ import argparse
 
 from . import quick_mount, real_nids, timewarp, timewarp_nodes
 from .completion import complete_vms
-from .deploy import FSTYPES
-from .vm_cluster import IP_FAMILIES, MDT_PLACEMENTS
+from .local_sh import FSTYPES, IP_FAMILIES
+from .vm_cluster import MDT_PLACEMENTS
 from .vm_options import Option
 
 
@@ -149,7 +149,8 @@ DEPLOY_OPTIONS: tuple[Option, ...] = (
         metavar="N",
         help="Back N OSTs with brd ram devices instead of virtio disks, "
         "for benchmarks that want the OST's backing store out of the "
-        "measurement.  Overrides the OSTDEV mapping from --ost-disks.",
+        "measurement.  Overrides the OSTDEV mapping from --ost-disks, "
+        "until the next deploy.",
     ),
     Option(
         ("--ram-ost-size",),
@@ -164,7 +165,8 @@ DEPLOY_OPTIONS: tuple[Option, ...] = (
     Option(
         ("--ram-mdt",),
         spelling="switch",
-        help="Put the MDT on a ram device too (default: leave it alone)",
+        help="With --ram-osts, put the MDT on a ram device too (default: "
+        "leave it alone)",
     ),
     Option(
         ("--zfs",),
@@ -227,8 +229,8 @@ DEPLOY_OPTIONS: tuple[Option, ...] = (
     Option(
         ("--ip-family",),
         choices=list(IP_FAMILIES),
-        help="Address family of the cluster's NIDs; ipv6 needs a tcp "
-        "extra NIC (default: the family of the last deploy, else ipv4)",
+        help="Address family of the NIDs; ipv6 needs a tcp extra NIC "
+        "(default: the family of the last deploy, else ipv4)",
     ),
     Option(
         ("--mdt-placement",),
@@ -257,11 +259,6 @@ VM_WHITEOUTS = {
     "client_only": "it names nodes",
     "only_nodes": "it names nodes",
     "mdt_placement": "every MDT is on the one VM",
-    "mdt_fstype": "deploy.py, which writes a VM's cfg/local.sh, has one "
-    "backend for all its targets",
-    "ost_fstype": "as --mdt-fstype",
-    "mgt_fstype": "as --mdt-fstype",
-    "ip_family": "a VM's NID is the one its lnet.conf gives it",
 }
 # `cluster deploy --image-lustre` takes the rest of a cluster's options, and
 # refuses these because it ...

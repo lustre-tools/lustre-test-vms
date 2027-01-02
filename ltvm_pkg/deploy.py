@@ -6,10 +6,8 @@ calls deploy_to_vm() for each.
 
 from __future__ import annotations
 
-import base64
 import contextlib
 import os
-import re
 import shlex
 import shutil
 import subprocess
@@ -20,10 +18,12 @@ import time
 from collections.abc import Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 
 from . import (
     artifact_lock,
     fast_copy,
+    local_sh,
     nvme_pi,
     sizes,
     staging_sources,
@@ -31,6 +31,7 @@ from . import (
     vm_claim,
     vm_net,
 )
+from .local_sh import OST_FILE_DIR, OstPlan
 from .paths import read_modinfo_field
 from .vm_net import (
     SSH_CONNECT_RETRY_DELAYS,
@@ -43,9 +44,10 @@ from .vm_net import (
     ssh_never_connected,
 )
 from .vm_state import (
+    ClusterInfo,
     VMInfo,
     VMNotFound,
-    lustre_libdir,
+    one_node,
 )
 
 DEPLOY_TIMEOUT_ENV = "LTVM_DEPLOY_TIMEOUT"
@@ -439,17 +441,11 @@ def deploy_to_vm(
     *,
     os_family: str = "rhel",
     userspace_only: bool = False,
-    ram_osts: int = 0,
-    ram_ost_size_gb: int = 32,
-    ram_mdt: bool = False,
     zfs_staging: Path | None = None,
-    fstype: str | None = None,
-    ost_count: int | None = None,
-    lnet: bool = False,
-    lnet_required: bool = False,
     zfs_arc_max: str | None = None,
     need_zfs: bool = False,
-) -> None:
+    **own: Any,
+) -> dict[str, Any]:
     """Stream a Lustre staging tree into a VM.
 
     1. tar | ssh the ZFS staging dir into / (``zfs_staging``), then the
@@ -457,27 +453,23 @@ def deploy_to_vm(
        and remove what an earlier deploy installed that this staging
        no longer has (DEPLOYED_FILES)
     2. depmod + ldconfig
-    3. Configure test disk mappings in cfg/local.sh
-    4. Optionally set the OST count (``ost_count``), file-backing the
-       OSTs past the VM's disks, or repoint the OSTs at brd ram devices
-       (``ram_osts``), for benchmarks that want the backing store out
-       of the picture.
-    5. Pin FSTYPE in cfg/local.sh (``fstype``)
-    6. Put back the OST count, FSTYPE and cluster blocks the staging's
-       stock cfg/local.sh replaced, where this deploy did not set them
-    7. With ``lnet``, for a VM not in a cluster, set NETTYPE and MGSNID
-       to the net its lnet.conf runs (configure_single_lnet); a net it
-       cannot work out fails the deploy only with ``lnet_required``
+    3. Write ltvm's blocks into the staging's stock cfg/local.sh, which
+       has replaced the guest's: _configure(), which takes ``own``
+
+    Returns the settings of a single VM that are in it now, for its record.
 
     A ZFS deploy also caps the ARC (configure_zfs_arc, ``zfs_arc_max``)
     and turns off MMP's pool suspend (configure_zfs_mmp).  With
-    ``need_zfs`` a ``userspace_only`` one does, where the cluster block
-    puts the VM's targets on ZFS, and it refuses a VM without ZFS.
+    ``need_zfs``, where the VM's targets are on ZFS, a ``userspace_only``
+    one does, and it refuses a VM without ZFS.
 
     Raises RuntimeError on failure.
     """
+    fstype, fstypes = own.get("fstype"), own.get("fstypes") or {}
     if vm.ost_pi and (
-        fstype == "zfs" or ram_osts or ost_count not in (None, 0)
+        fstypes.get("ost", fstype) not in (None, "ldiskfs")
+        or own.get("ram_osts")
+        or own.get("ost_count")
     ):
         raise RuntimeError(
             "--ost-pi requires ldiskfs and the VM's configured OSTs"
@@ -492,21 +484,15 @@ def deploy_to_vm(
         ):
             if not userspace_only:
                 _check_btf_base(vm, staging)
-            _deploy_to_vm(
+            return _deploy_to_vm(
                 vm,
                 staging,
                 os_family=os_family,
                 userspace_only=userspace_only,
-                ram_osts=ram_osts,
-                ram_ost_size_gb=ram_ost_size_gb,
-                ram_mdt=ram_mdt,
                 zfs_staging=zfs_staging,
-                fstype=fstype,
-                ost_count=ost_count,
-                lnet=lnet,
-                lnet_required=lnet_required,
                 zfs_arc_max=zfs_arc_max,
-                need_zfs=need_zfs or fstype == "zfs",
+                need_zfs=need_zfs or "zfs" in (fstype, *fstypes.values()),
+                **own,
             )
     except subprocess.TimeoutExpired as e:
         raise RuntimeError(
@@ -556,17 +542,11 @@ def _deploy_to_vm(
     *,
     os_family: str,
     userspace_only: bool,
-    ram_osts: int,
-    ram_ost_size_gb: int,
-    ram_mdt: bool,
     zfs_staging: Path | None,
-    fstype: str | None,
-    ost_count: int | None,
-    lnet: bool,
-    lnet_required: bool,
     zfs_arc_max: str | None,
     need_zfs: bool,
-) -> None:
+    **own: Any,
+) -> dict[str, Any]:
     if not staging.is_dir():
         raise RuntimeError(f"Staging directory not found: {staging}")
 
@@ -591,7 +571,7 @@ def _deploy_to_vm(
         if not userspace_only:
             unload_lustre(vm)
 
-    blocks = read_kept_blocks(vm.ssh_host, os_family)
+    had = read_local_sh(vm.ssh_host, os_family)
 
     stagings = [staging]
     if zfs_staging is not None and not userspace_only:
@@ -612,49 +592,10 @@ def _deploy_to_vm(
         configure_zfs_mmp(vm)
         configure_zfs_arc(vm, zfs_arc_max)
 
-    # Configure test framework's local.sh with VM disk topology
-    if vm.mdt_disks or vm.ost_disks:
-        _configure_disks(vm, os_family)
-
-    if ost_count is not None:
-        configure_ost_count(
-            vm.ssh_host,
-            ost_count,
-            vm.ost_disks,
-            vm.disk_size,
-            os_family=os_family,
-            prune=not userspace_only,
-            name=vm.name,
-        )
-
-    # ... then let ram OSTs override it, if asked for.  Ordering is
-    # deliberate: the virtio block stays in the file and the ram block
-    # follows it, so `source cfg/local.sh` takes the ram devices.
-    if ram_osts:
-        configure_ram_osts(
-            vm.ssh_host,
-            ram_osts,
-            ram_ost_size_gb,
-            ram_mdt=ram_mdt,
-            os_family=os_family,
-        )
-
-    if fstype is not None:
-        configure_fstype(vm.ssh_host, fstype, os_family=os_family)
-
-    skip = set()
-    if ost_count is not None or ram_osts:
-        skip.add(OST_COUNT_BEGIN)
-    if fstype is not None:
-        skip.add(FSTYPE_BEGIN)
-    restore_kept_blocks(vm.ssh_host, blocks, skip, os_family=os_family)
-
-    if lnet and uses_own_lnet(vm):
-        configure_single_lnet(
-            vm.ssh_host, os_family=os_family, required=lnet_required
-        )
+    now = _configure(vm, os_family, had, prune=not userspace_only, **own)
     if session is not None:
         session.ask({"op": "done", "installs": finish})
+    return now
 
 
 def _keeps_debug_info() -> bool:
@@ -1362,180 +1303,239 @@ def retire_stale_zfs(vm: VMInfo) -> None:
         )
 
 
-def configure_test_disks(
+# -- cfg/local.sh ---------------------------------------------------------
+
+
+def read_local_sh(ip: str, os_family: str = "rhel") -> str:
+    """The guest's cfg/local.sh, "" if it has none."""
+    cfg = local_sh.path(os_family)
+    r = run_ssh(ip, f"cat {cfg} 2>/dev/null; true", timeout=step_timeout())
+    # The command itself always succeeds.
+    if r.returncode != 0:
+        raise RuntimeError(
+            f"cannot read {cfg} over ssh (rc={r.returncode}): "
+            f"{(r.stderr or '').strip() or '(no stderr)'}"
+        )
+    return str(r.stdout)
+
+
+def write_local_sh(
     ip: str,
-    mdt_disks: int,
-    ost_disks: int,
-    disk_size_bytes: int = 0,
-    os_family: str = "rhel",
+    os_family: str,
+    blocks: dict[str, str],
     *,
     before: str = "",
     then: str = "",
-    pi_vm: VMInfo | None = None,
 ) -> str:
-    """Write OSTCOUNT/OSTDEV*/MDSCOUNT/MDSDEV*/OSTSIZE into cfg/local.sh.
-
-    Virtio disks are attached in order (MDT first, then OST),
-    starting at /dev/vdb (vda = rootfs).  *before* and *then* are shell
-    to run around it in the same ssh, whose output is returned.
-    """
-    testdir = f"{lustre_libdir(os_family)}/tests"
-    if pi_vm is not None:
-        nvme_pi.require_devices(ip, pi_vm.name, ost_disks)
-    script = test_disks_script(
-        mdt_disks, ost_disks, disk_size_bytes, os_family, pi_vm=pi_vm
-    )
+    """Put *blocks*, by begin marker, into a guest's cfg/local.sh, and take
+    out those that are "".  *before* and *then* are shell to run around it
+    in the same ssh, whose output is returned."""
+    script = f"{before}{local_sh.write_script(os_family, blocks)}\n{then}"
     try:
-        r = run_ssh(ip, f"{before}{script}\n{then}", timeout=step_timeout())
+        r = run_ssh(ip, script, timeout=step_timeout())
     except SshTimeout as e:
-        # Name the disk configuration, not the guard prepended to it.
-        raise SshTimeout(ip, script, e.timeout, e.output, e.stderr) from None
+        # Name the change, not the guard prepended to it.
+        what = ", ".join(b.removeprefix("# --- ") for b in blocks)
+        what = f"writing {what} to {local_sh.path(os_family)}"
+        raise SshTimeout(ip, what, e.timeout, e.output, e.stderr) from None
     if r.returncode == 255:
         raise SshFailed(ip, r)
     if r.returncode == 125:  # *before* refused, as for a suite that runs
         raise RuntimeError(r.stderr.strip())
     if r.returncode != 0:
         raise RuntimeError(
-            f"Failed to configure test disks in {testdir}/cfg/local.sh: "
-            f"{r.stderr.strip()}"
+            f"cannot write {local_sh.path(os_family)}: {r.stderr.strip()}"
         )
     return str(r.stdout)
 
 
-def test_disks_script(
-    mdt_disks: int,
-    ost_disks: int,
-    disk_size_bytes: int,
+def uses_own_lnet(vm: VMInfo) -> bool:
+    """Whether *vm*'s LNet may be other than tcp on eth0, which is all the
+    stock cfg/local.sh's NETTYPE and MGSNID can name."""
+    return bool(vm.shmrdma or vm.nics)
+
+
+def _disks_block(vm: VMInfo) -> str:
+    if vm.ost_pi:
+        nvme_pi.require_devices(vm.ssh_host, vm.name, vm.ost_disks)
+    return local_sh.disks_block(vm)
+
+
+def _lnet_block(
+    probed: str, ip_family: str, os_family: str, required: bool
+) -> str:
+    """The block that sets NETTYPE and MGSNID to the net a VM's lnet.conf
+    runs, by what LNET_PROBE printed, as a cluster's block does for its MGS.
+
+    The stock file takes tcp and the first Ethernet address, so a VM on
+    o2ib0(eth0) (``--shmrdma``) or with LNet on an extra NIC mounted an
+    MGS NID its LNet has no route to.  Unless *required*, a net that
+    cannot be worked out is a warning, and "".
+    """
+    cfg = local_sh.path(os_family)
+    try:
+        lnet = local_sh.lnet_from_probe(probed, ip_family or "ipv4")
+    except ValueError as e:
+        if required:
+            raise RuntimeError(f"cannot set NETTYPE in {cfg}: {e}") from None
+        print(
+            f"warning: {e}; leaving NETTYPE and MGSNID in {cfg} as "
+            f"shipped, which a mount may not reach",
+            file=sys.stderr,
+        )
+        return ""
+    return local_sh.lnet_block(lnet)
+
+
+_FILE_ASKED, _LNET_ASKED = "ltvm-local-sh", "ltvm-lnet"
+
+
+def ask_local_sh(os_family: str) -> str:
+    """Shell that prints the guest's cfg/local.sh for split_local_sh()."""
+    cfg = local_sh.path(os_family)
+    return f"echo {_FILE_ASKED}; cat {cfg} 2>/dev/null; echo"
+
+
+def split_local_sh(out: str) -> tuple[str, str]:
+    """What was printed before ask_local_sh(), and from it on."""
+    said, _, asked = out.partition(f"{_FILE_ASKED}\n")
+    return said, asked
+
+
+def _ask(vm: VMInfo, os_family: str) -> str:
+    """Shell that prints what _answered() reads, and changes nothing."""
+    net = f"; echo {_LNET_ASKED}; {local_sh.LNET_PROBE}"
+    return ask_local_sh(os_family) + (net if uses_own_lnet(vm) else "")
+
+
+def _answered(
+    vm: VMInfo, os_family: str, asked: str, required: bool
+) -> dict[str, str]:
+    """Put into *vm*'s record what somebody changed in its cfg/local.sh,
+    and return the LNet block if it has to change.  A cluster's node is
+    left to its cluster's block."""
+    text, _, probed = asked.partition(f"{_LNET_ASKED}\n")
+    c = one_node(vm)
+    local_sh.take_over(c, text)
+    blocks = local_sh.parse(text)
+    if not uses_own_lnet(vm) or local_sh.CLUSTER in blocks:
+        return {}
+    block = _lnet_block(probed, c.ip_family, os_family, required)
+    if block in ("", blocks.get(local_sh.LNET)):
+        return {}
+    return {local_sh.LNET: block}
+
+
+def configure_vm(
+    vm: VMInfo,
     os_family: str,
     *,
-    pi_vm: VMInfo | None = None,
+    before: str = "",
+    then: str = "",
+    lnet_required: bool = True,
 ) -> str:
-    """Shell for configure_test_disks, also run under the guest clock lock."""
-    testdir = f"{lustre_libdir(os_family)}/tests"
-    lines = []
+    """Make a single VM's cfg/local.sh describe its disks and its LNet,
+    whatever Lustre it has: a deploy writes both, and the stock file that
+    an image's own Lustre comes with names neither.
 
-    # Set device sizes in KB (test framework uses KB for OSTSIZE/MDSSIZE)
-    if disk_size_bytes:
-        size_kb = disk_size_bytes // 1024
-        if mdt_disks:
-            lines.append(f"MDSSIZE={size_kb}")
-        if ost_disks:
-            lines.append(f"OSTSIZE={size_kb}")
-
-    if mdt_disks:
-        lines.append(env_count("MDSCOUNT", mdt_disks))
-        for n in range(1, mdt_disks + 1):
-            letter = chr(ord("a") + n)
-            lines.append(f"MDSDEV{n}=/dev/vd{letter}")
-
-    if ost_disks:
-        lines.append(env_count("OSTCOUNT", ost_disks))
-        for n in range(1, ost_disks + 1):
-            if pi_vm is not None:
-                lines.extend(
-                    nvme_pi.config_lines(pi_vm.name, n, pi_vm.ost_pi, n)
-                )
-            else:
-                letter = chr(ord("a") + mdt_disks + n)
-                lines.append(f"OSTDEV{n}=/dev/vd{letter}")
-    if pi_vm is not None:
-        lines[0:0] = ["LTVM_PI_INTERVAL=()"]
-        lines.extend(nvme_pi.FLAKEY_CONFIG)
-
-    # The framework sets these in init_clients_lists(), but init_gss()
-    # (SHARED_KEY setup) runs first and uses both: an empty CLIENTS sends
-    # do_nodes to no_dsh, an empty CLIENTCOUNT is a bash syntax error.
-    lines.append("CLIENTS=${CLIENTS:-$HOSTNAME}")
-    lines.append("CLIENTCOUNT=${CLIENTCOUNT:-1}")
-
-    snippet = "\\n".join(lines)
-    cfg = f"{testdir}/cfg/local.sh"
-    tmp = "/tmp/.ltvm-disk-block"
-    return (
-        f"printf '# --- VM disk configuration (generated by ltvm deploy) ---\\n"
-        f"{snippet}\\n"
-        f"# --- END VM disk configuration ---\\n' > {tmp}; "
-        + splice_local_sh_block(
-            cfg,
-            tmp,
-            "# --- VM disk configuration",
-            "# --- END VM disk configuration",
-        )
-        + f"; rm -f {tmp}"
-    )
-
-
-# The settings ltvm's blocks write that the environment still overrides.
-ENV_SAVED = (
-    "MDSCOUNT",
-    "OSTCOUNT",
-    "FSTYPE",
-    "SHARED_DIRECTORY",
-    "LOAD_MODULES_REMOTE",
-    "NETTYPE",
-    "MGSNID",
-)
-ENV_SAVE_BEGIN = "# --- ltvm: target counts from the environment"
-ENV_SAVE_END = "# --- END ltvm: target counts from the environment"
-
-
-def env_count(var: str, n: int) -> str:
-    """``var=n``, unless the environment set ``var`` before cfg/local.sh.
-
-    The blocks sit after the stock ``${VAR:-default}`` lines, which have
-    already filled in any unset count, so the environment's own value is
-    the one ensure_env_save() kept at the top of the file.
+    One ssh, unless the LNet block has to change.  *before* is shell to
+    run first in it and *then* once the disks are written, and what they
+    print is returned.  *lnet_required* is _lnet_block()'s.
     """
-    return f"{var}=${{_ltvm_env_{var}:-{n}}}"
-
-
-def ensure_env_save(cfg: str) -> str:
-    """Shell that puts the lines saving the environment's settings at
-    the top of ``cfg``, ahead of the stock defaults, once.
-
-    A block from an older ltvm that saved fewer of them is replaced.
-    """
-    saves = "\\n".join(f"_ltvm_env_{v}=${{{v}-}}" for v in ENV_SAVED)
-    return (
-        f"if ! grep -q '^_ltvm_env_{ENV_SAVED[-1]}=' {cfg} 2>/dev/null; then "
-        f"{{ printf '{ENV_SAVE_BEGIN} ---\\n{saves}\\n{ENV_SAVE_END} ---\\n'; "
-        f"sed '/^{ENV_SAVE_BEGIN}/,/^{ENV_SAVE_END}/d' {cfg} 2>/dev/null; }} "
-        f"> {cfg}.ltvmnew && mv {cfg}.ltvmnew {cfg}; fi"
+    out = write_local_sh(
+        vm.ssh_host,
+        os_family,
+        {local_sh.DISKS: _disks_block(vm)},
+        before=before,
+        then=f"( {then or 'true'} )\n{_ask(vm, os_family)}",
     )
+    said, asked = split_local_sh(out)
+    if changed := _answered(vm, os_family, asked, lnet_required):
+        write_local_sh(vm.ssh_host, os_family, changed)
+    return said
 
 
-def splice_local_sh_block(cfg: str, block: str, begin: str, end: str) -> str:
-    """Shell that puts the marked block in file ``block`` into ``cfg``.
-
-    The block is rewritten where it already sits, or appended.  Deleting
-    and re-appending would be wrong: cfg/local.sh is sourced, so the last
-    assignment wins, and moving a block past a later one changes which
-    wins -- that is how an llmount silently put the OSTs back on the
-    virtio disks after configure_ram_osts had repointed them at brd.
-    ``begin`` and ``end`` are the starts of the marker lines, matched as
-    patterns by grep and awk, so they must hold no pattern characters.
-    """
-    return (
-        f"{{ {ensure_env_save(cfg)}; "
-        f"if grep -q '^{begin}' {cfg} 2>/dev/null; then "
-        f"awk -v f={block} '"
-        f"/^{begin}/ "
-        f"{{ while ((getline l < f) > 0) print l; close(f); s=1; next }} "
-        f"/^{end}/ {{ s=0; next }} "
-        f"!s {{ print }}' {cfg} > {cfg}.ltvmnew "
-        f"&& mv {cfg}.ltvmnew {cfg}; "
-        f"else printf '\\n' >> {cfg}; cat {block} >> {cfg}; fi; }}"
-    )
+def layout_script(vm: VMInfo, os_family: str) -> str:
+    """Shell that does configure_vm() later, in the guest, after a look at
+    it that changes nothing."""
+    r = run_ssh(vm.ssh_host, _ask(vm, os_family), timeout=step_timeout())
+    if r.returncode != 0:
+        raise SshFailed(vm.ssh_host, r)
+    _, asked = split_local_sh(r.stdout)
+    blocks = {
+        local_sh.DISKS: _disks_block(vm),
+        **_answered(vm, os_family, asked, required=False),
+    }
+    return local_sh.write_script(os_family, blocks)
 
 
-def configure_ram_osts(
-    ip: str,
-    count: int,
-    size_gb: int,
+def _configure(
+    vm: VMInfo,
+    os_family: str,
+    had: str,
+    *,
+    prune: bool,
+    fstype: str | None = None,
+    fstypes: dict[str, str] | None = None,
+    ost_count: int | None = None,
+    ram_osts: int = 0,
+    ram_ost_size_gb: int = 32,
     ram_mdt: bool = False,
-    os_family: str = "rhel",
-) -> None:
-    """Back the OSTs with brd ram devices instead of virtio disks.
+    lnet: bool = False,
+    lnet_required: bool = False,
+    ip_family: str | None = None,
+) -> dict[str, Any]:
+    """Write the blocks of a VM whose cfg/local.sh a deploy has replaced
+    with the staging's stock one: the VM's disks, what the deploy was given
+    an option for, and else what the file had before, *had*.
+
+    Returns the settings that the VM has now, for its record.  *lnet* is
+    for a VM that is not in a cluster: set NETTYPE and MGSNID too, to an
+    address of *ip_family* or the one it had.
+    """
+    c = one_node(vm)
+    kept = local_sh.parse(had)
+    ip_family = ip_family or local_sh.settings(had, True).get("ip_family")
+    blocks = {
+        b: kept.get(b, "")
+        for b in (local_sh.OST_COUNT, local_sh.BACKENDS, local_sh.CLUSTER)
+    }
+    hosts = {vm.name: vm.ssh_host}
+    if vm.mdt_disks or vm.ost_disks:
+        blocks[local_sh.DISKS] = _disks_block(vm)
+    if ost_count is not None:
+        sizes = {vm.name: vm.disk_size}
+        plan = plan_ost_files(c, ost_count, hosts, sizes, prune=prune)
+        blocks[local_sh.OST_COUNT] = (
+            local_sh.osts_block(vm, ost_count, plan) if ost_count else ""
+        )
+    if ram_osts:
+        ram = plan_ram(c, hosts, ram_osts, ram_ost_size_gb, int(ram_mdt))
+        blocks[local_sh.RAM_OSTS] = local_sh.osts_block(vm, ram_osts, ram)
+        blocks[local_sh.OST_COUNT] = ""
+    if fstype:
+        blocks[local_sh.BACKENDS] = local_sh.fstype_block(fstype, fstypes)
+    if lnet and uses_own_lnet(vm) and not blocks[local_sh.CLUSTER]:
+        r = run_ssh(vm.ssh_host, local_sh.LNET_PROBE, timeout=step_timeout())
+        said = r.stdout if r.returncode == 0 else f"ssh: {r.stderr.strip()}"
+        blocks[local_sh.LNET] = _lnet_block(
+            said, ip_family or "", os_family, lnet_required
+        )
+    if any(blocks.values()):
+        # In the file's order, as the last one wins.
+        blocks = {b: blocks.get(b, "") for b in local_sh.BLOCKS}
+        write_local_sh(vm.ssh_host, os_family, blocks)
+    return local_sh.settings("".join(blocks.values()), single=True)
+
+
+# -- targets that are not on a disk ---------------------------------------
+
+
+def plan_ram(
+    c: ClusterInfo, hosts: dict[str, str], osts: int, size_gb: int, mdts: int
+) -> OstPlan:
+    """Back *osts* OSTs, dealt out over the OSS nodes, and then *mdts* MDTs
+    with brd ram devices instead of disks.
 
     For benchmarks that want the OST's backing store out of the
     measurement: a ram OST is the honest "infinitely fast disk".  It is
@@ -1548,38 +1548,24 @@ def configure_ram_osts(
     * Pages are allocated on write, so ``rd_size`` is a ceiling rather
       than a reservation -- but the memory is real and is not reclaimed
       until the device goes away.  Size for the intended sweep, not for
-      the node's RAM.
+      the node's RAM.  Each node has a device for every target, and uses
+      those of its own.
     * ``rd_nr``/``rd_size`` are load-time only and cannot be changed on a
       loaded module, which in turn cannot be unloaded while a device is
       held open.  So a differing geometry needs Lustre unmounted first;
       say that plainly rather than failing inside modprobe.
-
-    The OSTDEV block is appended *after* whatever ``configure_test_disks``
-    wrote.  cfg/local.sh is sourced, so the later assignment wins, and
-    both blocks stay visible in the file -- which matters when someone
-    is trying to work out why an OST is not where they expected.
     """
-    testdir = f"{lustre_libdir(os_family)}/tests"
-    env_save = ensure_env_save(f"{testdir}/cfg/local.sh")
-    ndev = count + 1 if ram_mdt else count
-    rd_size_kb = size_gb * 1024 * 1024
-    size_kb = size_gb * 1024 * 1024
-
-    lines = [env_count("OSTCOUNT", count), f"OSTSIZE={size_kb}"]
-    for n in range(1, count + 1):
-        lines.append(f"OSTDEV{n}=/dev/ram{n - 1}")
-    if ram_mdt:
-        lines += [
-            env_count("MDSCOUNT", 1),
-            f"MDSSIZE={size_kb}",
-            f"MDSDEV1=/dev/ram{count}",
-        ]
-    snippet = "\\n".join(lines)
-
+    oss = c.oss_nodes()
+    plan = OstPlan(
+        {n: oss[(n - 1) % len(oss)].name for n in range(1, osts + 1)},
+        size_gb * 1024 * 1024,
+        ram=True,
+        ram_mdts=mdts,
+    )
     script = (
         # Reload brd only when the geometry actually differs: a needless
         # rmmod would fail on a mounted filesystem for no reason.
-        f"want_nr={ndev}; want_kb={rd_size_kb}; "
+        f"want_nr={osts + mdts}; want_kb={plan.size_kb}; "
         f"if [ -d /sys/module/brd ]; then "
         f"  have_nr=$(ls -d /sys/block/ram* 2>/dev/null | wc -l); "
         f"  have_kb=$(( $(cat /sys/block/ram0/size 2>/dev/null || echo 0) / 2 )); "
@@ -1595,31 +1581,22 @@ def configure_ram_osts(
         f"for i in $(seq 0 $((want_nr - 1))); do "
         f'  [ -b /dev/ram$i ] || {{ echo "/dev/ram$i missing" >&2; exit 1; }}; '
         f"  wipefs -a /dev/ram$i >/dev/null 2>&1 || true; "
-        f"done; "
-        f"{env_save}; "
-        f"sed -i '/^# --- RAM OST configuration/,/^# --- END RAM OST/d' "
-        f"{testdir}/cfg/local.sh 2>/dev/null || true; "
-        f"printf '\\n# --- RAM OST configuration (generated by ltvm deploy) ---\\n"
-        f"{snippet}\\n"
-        f"# --- END RAM OST configuration ---\\n' >> {testdir}/cfg/local.sh"
+        f"done"
     )
-    r = run_ssh(ip, script, timeout=step_timeout())
-    if r.returncode != 0:
-        raise RuntimeError(
-            f"Failed to configure ram OSTs: {r.stderr.strip() or r.stdout.strip()}"
-        )
+    mds = [node.name for node in c.mds_nodes()] if mdts else []
+    for name in sorted({*plan.hosts.values(), *mds}):
+        r = run_ssh(hosts[name], script, timeout=step_timeout())
+        if r.returncode != 0:
+            raise RuntimeError(
+                f"Failed to configure ram targets on {name}: "
+                f"{r.stderr.strip() or r.stdout.strip()}"
+            )
+    return plan
 
 
-OST_FILE_DIR = "/var/lib/ltvm/ost-files"
 # Root space left over when every file-backed OST is full.
 OST_FILE_RESERVE_KB = 1024 * 1024
 OST_FILE_MIN_KB = 256 * 1024
-OST_COUNT_BEGIN = "# --- OST count"
-OST_COUNT_END = "# --- END OST count"
-
-
-def ost_file_path(n: int) -> str:
-    return f"{OST_FILE_DIR}/ost{n}"
 
 
 def prepare_ost_files(ip: str, keep: list[int], *, prune: bool) -> int:
@@ -1679,365 +1656,59 @@ def ost_file_kb(space_kb: int, nfiles: int, cap_kb: int) -> int:
     return share if share >= OST_FILE_MIN_KB else 0
 
 
-def ost_space_error(where: str, nfiles: int, space_kb: int) -> str:
-    need_mb = (nfiles * OST_FILE_MIN_KB + OST_FILE_RESERVE_KB) // 1024
-    return (
-        f"{nfiles} file-backed OSTs need at least {need_mb} MB free in "
-        f"{OST_FILE_DIR} on {where}, which has {space_kb // 1024} MB.  "
-        f"Ask for fewer OSTs, or recreate it with a larger --root-size "
-        f"or more --ost-disks."
-    )
-
-
-def configure_ost_count(
-    ip: str,
-    count: int,
-    ost_disks: int,
-    disk_size_bytes: int = 0,
-    os_family: str = "rhel",
+def plan_ost_files(
+    c: ClusterInfo,
+    ost_count: int,
+    hosts: dict[str, str],
+    disk_sizes: dict[str, int],
     *,
-    prune: bool = True,
-    name: str = "",
-) -> None:
-    """Run ``count`` OSTs, file-backing those past the VM's OST disks.
+    prune: bool,
+) -> OstPlan | None:
+    """Spread the OSTs past the OSS disks over the OSS nodes, in turn.
 
-    The block stays in cfg/local.sh until a deploy asks for another
-    count; 0 removes it, which puts the VM back on one OST per disk.
-    It is spliced in place after the disk block, which llmount and
-    `suite run` rewrite in place too, so neither undoes it.  A RAM OST
-    block would outrank it, being appended later, so it goes.
-
-    ``prune`` removes the files of OSTs no longer wanted; leave it off
-    when Lustre may still be running on them (--userspace-only).
+    Every OSS node is prepared, so one that holds no file OST any more
+    has its old files removed.  Leave *prune* off when Lustre may still
+    be running on them (--userspace-only).  The size is the smallest any
+    node can give its share, so all OSTs stay alike.
     """
-    testdir = f"{lustre_libdir(os_family)}/tests"
-    cfg = f"{testdir}/cfg/local.sh"
-    keep = list(range(ost_disks + 1, count + 1))
-    space = prepare_ost_files(ip, keep, prune=prune)
-
-    drop_ram = (
-        f"sed -i '/^# --- RAM OST configuration/,/^# --- END RAM OST/d' "
-        f"{cfg} 2>/dev/null || true"
-    )
-    if count == 0:
-        script = (
-            f"sed -i '/^{OST_COUNT_BEGIN}/,/^{OST_COUNT_END}/d' {cfg} "
-            f"2>/dev/null || true"
+    oss = c.oss_nodes()
+    if ost_count and not oss:
+        raise RuntimeError(
+            f"cluster {c.name!r} has no OSS node for --ost-count"
         )
-    else:
-        lines = [env_count("OSTCOUNT", count)]
-        if keep:
-            size_kb = ost_file_kb(space, len(keep), disk_size_bytes // 1024)
-            if not size_kb:
-                raise RuntimeError(
-                    ost_space_error(name or ip, len(keep), space)
-                )
-            # One OSTSIZE for every OST: the disk-backed ones are
-            # formatted down to the files' size, so all are alike.
-            lines.append(f"OSTSIZE={size_kb}")
-            lines += [f"OSTDEV{n}={ost_file_path(n)}" for n in keep]
-            print(
-                f"  {count} OSTs: {min(count, ost_disks)} on disks, "
-                f"{len(keep)} file-backed in {OST_FILE_DIR}, "
-                f"{size_kb // 1024} MB each",
-                file=sys.stderr,
+    first = sum(n.ost_disks for n in oss) + 1
+    plan = OstPlan(
+        {
+            n: oss[i % len(oss)].name
+            for i, n in enumerate(range(first, ost_count + 1))
+        },
+        0,
+    )
+    cap_kb = local_sh.min_disk_kb(oss, disk_sizes)
+    for node in oss:
+        keep = [n for n, host in plan.hosts.items() if host == node.name]
+        space = prepare_ost_files(hosts[node.name], keep, prune=prune)
+        if not keep:
+            continue
+        kb = ost_file_kb(space, len(keep), cap_kb)
+        if not kb:
+            need = len(keep) * OST_FILE_MIN_KB + OST_FILE_RESERVE_KB
+            raise RuntimeError(
+                f"{len(keep)} file-backed OSTs need at least {need // 1024} MB "
+                f"free in {OST_FILE_DIR} on {node.name}, which has "
+                f"{space // 1024} MB.  Ask for fewer OSTs, or recreate it "
+                f"with a larger --root-size or more --ost-disks."
             )
-        snippet = "\\n".join(lines)
-        tmp = "/tmp/.ltvm-ost-count-block"
-        script = (
-            f"{drop_ram}; "
-            f"printf '{OST_COUNT_BEGIN} (generated by ltvm deploy) ---\\n"
-            f"{snippet}\\n"
-            f"{OST_COUNT_END} ---\\n' > {tmp}; "
-            + splice_local_sh_block(cfg, tmp, OST_COUNT_BEGIN, OST_COUNT_END)
-            + f"; rm -f {tmp}"
-        )
-    r = run_ssh(ip, script, timeout=step_timeout())
-    if r.returncode != 0:
-        raise RuntimeError(
-            f"Failed to set the OST count in {cfg}: {r.stderr.strip()}"
-        )
-
-
-FSTYPE_BEGIN = "# --- FSTYPE"
-FSTYPE_END = "# --- END FSTYPE"
-
-
-# What the framework can put a target on.  wbcfs keeps it in memory.
-FSTYPES = ("ldiskfs", "zfs", "wbcfs")
-# The framework's variable for the backend of each kind of target.
-ROLE_FSTYPES = {"mdt": "MDSFSTYPE", "ost": "OSTFSTYPE", "mgt": "MGSFSTYPE"}
-
-
-def role_fstype_line(role: str, fstype: str) -> str:
-    """The backend of the *role* targets where it is not FSTYPE's, unless
-    the environment set that or FSTYPE.  Exported, or a script started
-    from another would take the first one's FSTYPE for the environment's.
-    """
-    var = ROLE_FSTYPES[role]
-    return f"export {var}=${{{var}:-${{_ltvm_env_FSTYPE:-{fstype}}}}}"
-
-
-def fstype_line(fstype: str) -> str:
-    """``FSTYPE=fstype``, unless the environment set FSTYPE.
-
-    Set it in the environment (``FSTYPE=ldiskfs sanity.sh``) to run the
-    other backend on a VM that has both, as with the counts.
-    """
-    return f"FSTYPE=${{_ltvm_env_FSTYPE:-{fstype}}}"
-
-
-def configure_fstype(ip: str, fstype: str, os_family: str = "rhel") -> None:
-    """Pin FSTYPE in cfg/local.sh.
-
-    In the file rather than exported for llmount.sh alone: auster and a
-    bare sanity.sh source cfg/local.sh too, and would otherwise take
-    the stock ``FSTYPE=${FSTYPE:-ldiskfs}``.
-
-    Nothing else changes for ZFS.  The framework reads MDSDEV*/OSTDEV*
-    as the *vdevs* to build pools on (mdsvdevname/ostvdevname in
-    test-framework.sh) and derives the dataset names itself, so the
-    /dev/vd* mapping configure_test_disks wrote is what ZFS wants too.
-    """
-    if fstype not in FSTYPES:
-        raise ValueError(f"unsupported fstype: {fstype!r}")
-    cfg = f"{lustre_libdir(os_family)}/tests/cfg/local.sh"
-    script = (
-        f"sed -i '/^{FSTYPE_BEGIN}/,/^{FSTYPE_END}/d' {cfg} "
-        f"2>/dev/null || true; "
-        f"{ensure_env_save(cfg)}; "
-        f"printf '\\n{FSTYPE_BEGIN} (generated by ltvm deploy) ---\\n"
-        f"{fstype_line(fstype)}\\n"
-        f"{FSTYPE_END} ---\\n' >> {cfg}"
+        plan.size_kb = min(plan.size_kb or kb, kb)
+    if not plan.hosts:
+        return None
+    print(
+        f"  {ost_count} OSTs: {ost_count - len(plan.hosts)} on disks, "
+        f"{len(plan.hosts)} file-backed in {OST_FILE_DIR}, "
+        f"{plan.size_kb // 1024} MB each",
+        file=sys.stderr,
     )
-    r = run_ssh(ip, script, timeout=step_timeout())
-    if r.returncode != 0:
-        raise RuntimeError(
-            f"Failed to set FSTYPE={fstype} in {cfg}: {r.stderr.strip()}"
-        )
-
-
-LNET_BEGIN = "# --- LNet"
-LNET_END = "# --- END LNet"
-_CLUSTER_MEMBER = "ltvm-cluster-member"
-_LNET_ASKED, _LNET_NOW = "ltvm-lnet", "ltvm-lnet-block"
-
-
-def configure_vm(
-    vm: VMInfo,
-    os_family: str,
-    *,
-    before: str = "",
-    then: str = "",
-    lnet_required: bool = True,
-) -> str:
-    """Make a single VM's cfg/local.sh describe its disks and its LNet,
-    whatever Lustre it has: a deploy writes both, and the stock file that
-    an image's own Lustre comes with names neither.
-
-    One ssh, unless the LNet block has to change.  *before* is shell to
-    run first in it and *then* once the disks are written, and what they
-    print is returned.  *lnet_required* is configure_single_lnet()'s.
-    """
-    own = uses_own_lnet(vm)
-    if own:
-        then = (
-            f"( {then or 'true'} )\necho {_LNET_ASKED}\n{lnet_probe(os_family)}"
-        )
-    out = _configure_disks(vm, os_family, before, then)
-    said, _, lnet = out.partition(f"{_LNET_ASKED}\n")
-    if own:
-        _write_lnet(vm.ssh_host, lnet_script(lnet, os_family, lnet_required))
-    return said
-
-
-def _configure_disks(
-    vm: VMInfo, os_family: str, before: str = "", then: str = ""
-) -> str:
-    return configure_test_disks(
-        vm.ssh_host,
-        vm.mdt_disks,
-        vm.ost_disks,
-        vm.disk_size,
-        os_family=os_family,
-        before=before,
-        then=then,
-        pi_vm=vm if vm.ost_pi else None,
-    )
-
-
-def uses_own_lnet(vm: VMInfo) -> bool:
-    """Whether *vm*'s LNet may be other than tcp on eth0, which is all the
-    stock cfg/local.sh's NETTYPE and MGSNID can name."""
-    return bool(vm.shmrdma or vm.nics)
-
-
-def configure_single_lnet(
-    ip: str, os_family: str = "rhel", required: bool = True
-) -> None:
-    """Set NETTYPE and MGSNID in a single VM's cfg/local.sh to the net
-    its lnet.conf runs, as a cluster deploy does for its MGS.
-
-    The stock file takes tcp and the first Ethernet address, so a VM on
-    o2ib0(eth0) (``--shmrdma``) or with LNet on an extra NIC mounted an
-    MGS NID its LNet has no route to.  A cluster member is left to its
-    cluster block.  Unless *required*, a net that cannot be worked out
-    leaves the stock file with a warning rather than failing.
-    """
-    r = run_ssh(ip, lnet_probe(os_family), timeout=step_timeout())
-    said = r.stdout if r.returncode == 0 else f"ssh: {r.stderr.strip()}"
-    _write_lnet(ip, lnet_script(said, os_family, required))
-
-
-def _write_lnet(ip: str, script: str) -> None:
-    if not script:
-        return
-    r = run_ssh(ip, script, timeout=step_timeout())
-    if r.returncode != 0:
-        raise RuntimeError(
-            f"Failed to set NETTYPE and MGSNID in cfg/local.sh: "
-            f"{r.stderr.strip()}"
-        )
-
-
-def lnet_probe(os_family: str) -> str:
-    """Shell that prints what lnet_script() reads, and changes nothing."""
-    from .vm_cluster import CLUSTER_BLOCK_BEGIN, LNET_PROBE
-
-    cfg = f"{lustre_libdir(os_family)}/tests/cfg/local.sh"
-    return (
-        f"grep -q '^{CLUSTER_BLOCK_BEGIN}' {cfg} 2>/dev/null && "
-        f"{{ echo {_CLUSTER_MEMBER}; exit 0; }}; {LNET_PROBE}; "
-        f"echo {_LNET_NOW}; "
-        f"sed -n '/^{LNET_BEGIN}/,/^{LNET_END}/p' {cfg} 2>/dev/null; true"
-    )
-
-
-def lnet_script(said: str, os_family: str, required: bool) -> str:
-    """Shell that writes the LNet block for what lnet_probe() printed, or
-    "" if it is there already or is not to be."""
-    from .vm_cluster import lnet_from_probe
-
-    if said.startswith(_CLUSTER_MEMBER):
-        return ""
-    cfg = f"{lustre_libdir(os_family)}/tests/cfg/local.sh"
-    probed, _, now = said.partition(f"{_LNET_NOW}\n")
-    try:
-        lnet = lnet_from_probe(probed)
-    except ValueError as e:
-        if required:
-            raise RuntimeError(f"cannot set NETTYPE in {cfg}: {e}") from None
-        print(
-            f"warning: {e}; leaving NETTYPE and MGSNID in {cfg} as "
-            f"shipped, which a mount may not reach",
-            file=sys.stderr,
-        )
-        return ""
-    net, nid = lnet.nettype, lnet.mgsnid
-    # Another net that the environment names stands, as the stock lines
-    # before this block have it.
-    block = (
-        f"{LNET_BEGIN} (generated by ltvm deploy) ---\n"
-        f'if [ "${{_ltvm_env_NETTYPE:-{net}}}" = "{net}" ] && '
-        f'[ "${{_ltvm_env_MGSNID:-{nid}}}" = "{nid}" ]; then\n'
-        f"NETTYPE={net}\nMGSNID={nid}\nfi\n"
-        f"{LNET_END} ---\n"
-    )
-    if now == block:
-        return ""
-    return (
-        f"{{ {ensure_env_save(cfg)}; }} && "
-        f"sed -i '/^{LNET_BEGIN}/,/^{LNET_END}/d' {cfg} && "
-        f"printf '\\n%s' {shlex.quote(block)} >> {cfg}"
-    )
-
-
-def _kept_blocks() -> list[tuple[str, str]]:
-    """The cfg/local.sh blocks a deploy keeps unless it rewrites them,
-    in the order it puts them back."""
-    from .vm_cluster import CLUSTER_BLOCK_BEGIN, CLUSTER_BLOCK_END
-
-    return [
-        (OST_COUNT_BEGIN, OST_COUNT_END),
-        (FSTYPE_BEGIN, FSTYPE_END),
-        (CLUSTER_BLOCK_BEGIN, CLUSTER_BLOCK_END),
-    ]
-
-
-def parse_kept_blocks(text: str) -> dict[str, str]:
-    """The kept blocks in a cfg/local.sh, by begin marker."""
-    lines = text.splitlines()
-    blocks: dict[str, str] = {}
-    for begin, end in _kept_blocks():
-        start = next(
-            (i for i, ln in enumerate(lines) if ln.startswith(begin)), None
-        )
-        if start is None:
-            continue
-        stop = next(
-            (
-                i
-                for i in range(start + 1, len(lines))
-                if lines[i].startswith(end)
-            ),
-            None,
-        )
-        if stop is not None:
-            blocks[begin] = "\n".join(lines[start : stop + 1]) + "\n"
-    # An older ltvm pinned FSTYPE outright, ignoring the environment.
-    if FSTYPE_BEGIN in blocks:
-        blocks[FSTYPE_BEGIN] = re.sub(
-            r"^FSTYPE=(\w+)$",
-            lambda m: fstype_line(m.group(1)),
-            blocks[FSTYPE_BEGIN],
-            flags=re.M,
-        )
-    return blocks
-
-
-def read_kept_blocks(ip: str, os_family: str = "rhel") -> dict[str, str]:
-    """The kept blocks in the VM's cfg/local.sh, read before a deploy
-    replaces the file with the staging's stock one."""
-    cfg = f"{lustre_libdir(os_family)}/tests/cfg/local.sh"
-    r = run_ssh(ip, f"cat {cfg} 2>/dev/null; true", timeout=step_timeout())
-    # The command itself always succeeds.
-    if r.returncode != 0:
-        raise RuntimeError(
-            f"cannot read {cfg} over ssh (rc={r.returncode}): "
-            f"{(r.stderr or '').strip() or '(no stderr)'}"
-        )
-    return parse_kept_blocks(r.stdout)
-
-
-def restore_kept_blocks(
-    ip: str,
-    blocks: dict[str, str],
-    skip: set[str],
-    os_family: str = "rhel",
-) -> None:
-    """Put back the blocks a deploy did not rewrite itself."""
-    cfg = f"{lustre_libdir(os_family)}/tests/cfg/local.sh"
-    tmp = "/tmp/.ltvm-kept-block"
-    steps = []
-    for begin, end in _kept_blocks():
-        if begin in skip or begin not in blocks:
-            continue
-        data = base64.b64encode(blocks[begin].encode()).decode()
-        steps.append(
-            f"echo {data} | base64 -d > {tmp} && "
-            + splice_local_sh_block(cfg, tmp, begin, end)
-        )
-    if not steps:
-        return
-    r = run_ssh(
-        ip,
-        " && ".join(steps) + f"; rc=$?; rm -f {tmp}; exit $rc",
-        timeout=step_timeout(),
-    )
-    if r.returncode != 0:
-        raise RuntimeError(
-            f"Failed to keep ltvm's settings in {cfg}: {r.stderr.strip()}"
-        )
+    return plan
 
 
 def targets_unformatted(vm: VMInfo) -> bool:

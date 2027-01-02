@@ -17,11 +17,9 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from ltvm_pkg import deploy, lustre_deploy, lustre_mount, vm_net
+from ltvm_pkg import deploy, local_sh, lustre_deploy, lustre_mount, vm_net
 from ltvm_pkg.cli.util import run_handler
-from ltvm_pkg.nic_spec import NicSpec
 from ltvm_pkg.vm_state import CommandError, VMInfo, VMNotFound, load_nodes
-from tests.host_marks import needs_gnu_sed
 
 # conftest stubs it.
 _unmount_clients = deploy.unmount_clients
@@ -76,187 +74,6 @@ def _make_vm(
     )
 
 
-# ── configure_test_disks ─────────────────────────────────
-
-
-class TestConfigureTestDisks:
-    """configure_test_disks writes a correct disk topology into local.sh."""
-
-    def _capture_script(
-        self,
-        mdt: int,
-        ost: int,
-        disk_size: int = 0,
-        os_family: str = "rhel",
-    ) -> str:
-        captured: dict = {}
-
-        def fake_run_ssh(ip, script, timeout=30):
-            captured["ip"] = ip
-            captured["script"] = script
-            return _ok()
-
-        with patch("ltvm_pkg.deploy.run_ssh", side_effect=fake_run_ssh):
-            deploy.configure_test_disks(
-                "10.0.0.1",
-                mdt,
-                ost,
-                disk_size,
-                os_family=os_family,
-            )
-        return captured["script"]
-
-    def test_mdt_only_starts_at_vdb(self) -> None:
-        """Single MDT disk maps to /dev/vdb (vda is rootfs)."""
-        script = self._capture_script(mdt=1, ost=0)
-        assert "MDSCOUNT=${_ltvm_env_MDSCOUNT:-1}" in script
-        assert "MDSDEV1=/dev/vdb" in script
-        assert "OSTCOUNT=${_ltvm_env_OSTCOUNT" not in script
-
-    def test_mdt_and_ost_ordering(self) -> None:
-        """MDT disks come first, then OST disks in allocation order."""
-        # mdt=2, ost=3: MDSDEV1=vdb, MDSDEV2=vdc, OSTDEV1=vdd, vde, vdf
-        script = self._capture_script(mdt=2, ost=3)
-        assert "MDSCOUNT=${_ltvm_env_MDSCOUNT:-2}" in script
-        assert "MDSDEV1=/dev/vdb" in script
-        assert "MDSDEV2=/dev/vdc" in script
-        assert "OSTCOUNT=${_ltvm_env_OSTCOUNT:-3}" in script
-        assert "OSTDEV1=/dev/vdd" in script
-        assert "OSTDEV2=/dev/vde" in script
-        assert "OSTDEV3=/dev/vdf" in script
-
-    def test_ost_only(self) -> None:
-        """OST-only VMs get OSTDEV1=vdb (skipping the MDT range)."""
-        script = self._capture_script(mdt=0, ost=2)
-        assert "OSTCOUNT=${_ltvm_env_OSTCOUNT:-2}" in script
-        assert "OSTDEV1=/dev/vdb" in script
-        assert "OSTDEV2=/dev/vdc" in script
-        assert "MDSCOUNT=${_ltvm_env_MDSCOUNT" not in script
-
-    def test_disk_size_in_kb(self) -> None:
-        """disk_size_bytes emits MDSSIZE/OSTSIZE in kilobytes."""
-        # 500 MiB
-        script = self._capture_script(
-            mdt=1,
-            ost=1,
-            disk_size=500 * 1024 * 1024,
-        )
-        assert "MDSSIZE=512000" in script
-        assert "OSTSIZE=512000" in script
-
-    def test_no_size_when_zero(self) -> None:
-        """disk_size=0 omits MDSSIZE/OSTSIZE entirely."""
-        script = self._capture_script(mdt=1, ost=1, disk_size=0)
-        assert "MDSSIZE" not in script
-        assert "OSTSIZE" not in script
-
-    def test_size_only_for_present_roles(self) -> None:
-        """OSTSIZE is only written when there are OST disks."""
-        script = self._capture_script(mdt=1, ost=0, disk_size=1024 * 1024)
-        assert "MDSSIZE=1024" in script
-        assert "OSTSIZE" not in script
-
-    def test_stop_keeps_dm_flakey_mappers(self) -> None:
-        """CLEANUP_DM_DEV stays the framework's false, as in CI: with true,
-        every stop() drops the mapper while ${facet}_dev can still name
-        it, and the next start fails (sanity 160h, 278)."""
-        assert "CLEANUP_DM_DEV" not in self._capture_script(mdt=1, ost=1)
-
-    def test_client_defaults_for_setup(self) -> None:
-        """init_gss() runs before init_clients_lists() and needs both."""
-        script = self._capture_script(mdt=1, ost=1)
-        assert "CLIENTS=${CLIENTS:-$HOSTNAME}" in script
-        assert "CLIENTCOUNT=${CLIENTCOUNT:-1}" in script
-
-    def test_markers_wrap_generated_block(self) -> None:
-        """The generated snippet is wrapped in VM-disk sentinel markers."""
-        script = self._capture_script(mdt=1, ost=1)
-        assert "# --- VM disk configuration" in script
-        assert "# --- END VM disk configuration" in script
-
-    def test_script_rewrites_block_in_place(self) -> None:
-        """Regenerating keeps the block where it is instead of appending."""
-        script = self._capture_script(mdt=1, ost=1)
-        # Appending would move the block past anything set after it, and
-        # cfg/local.sh is sourced, so the last assignment wins.
-        assert "VM disk configuration" in script
-        assert "awk" in script
-        assert not script.rstrip().endswith(">> {}".format("cfg/local.sh"))
-
-    def test_regenerating_does_not_outrank_a_later_block(self) -> None:
-        """A block written after ours keeps winning when we regenerate.
-
-        This is the llmount-reverts-RAM-OSTs bug: configure_test_disks
-        used to delete its block and re-append, which moved it past the
-        RAM OST block and silently put the OSTs back on virtio disks.
-        """
-        script = self._capture_script(mdt=1, ost=1)
-        with tempfile.TemporaryDirectory() as d:
-            cfgdir = Path(d) / "usr/lib64/lustre/tests/cfg"
-            cfgdir.mkdir(parents=True)
-            cfg = cfgdir / "local.sh"
-            cfg.write_text(
-                "# --- VM disk configuration (generated by ltvm deploy) ---\n"
-                "OSTCOUNT=1\n"
-                "OSTDEV1=/dev/vdz\n"
-                "# --- END VM disk configuration ---\n"
-                "\n"
-                "# --- RAM OST configuration (generated by ltvm deploy) ---\n"
-                "OSTCOUNT=2\n"
-                "OSTDEV1=/dev/ram0\n"
-                "# --- END RAM OST configuration ---\n"
-            )
-            # run the generated script against the sandbox copy
-            local = script.replace(
-                "/usr/lib64/lustre/tests/cfg/local.sh", str(cfg)
-            )
-            subprocess.run(["bash", "-c", local], check=True)
-
-            body = cfg.read_text()
-            assert body.index("VM disk configuration") < body.index(
-                "RAM OST configuration"
-            ), "the regenerated block jumped past the RAM OST block"
-            # and the virtio block really was refreshed in place
-            assert "OSTDEV1=/dev/vdc" in body
-            assert "/dev/vdz" not in body
-            # sourcing it must still land on the ram device
-            out = subprocess.run(
-                ["bash", "-c", f". {cfg}; echo $OSTDEV1"],
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            assert out.stdout.strip() == "/dev/ram0"
-
-    def test_debian_libdir(self) -> None:
-        """debian os_family writes to /usr/lib/lustre (not /usr/lib64)."""
-        script = self._capture_script(
-            mdt=1,
-            ost=1,
-            os_family="debian",
-        )
-        assert "/usr/lib/lustre/tests/cfg/local.sh" in script
-        assert "/usr/lib64/lustre" not in script
-
-    def test_rhel_libdir(self) -> None:
-        """rhel os_family writes to /usr/lib64/lustre."""
-        script = self._capture_script(
-            mdt=1,
-            ost=1,
-            os_family="rhel",
-        )
-        assert "/usr/lib64/lustre/tests/cfg/local.sh" in script
-
-    def test_failure_raises_runtimeerror(self) -> None:
-        """A non-zero ssh result surfaces as RuntimeError with stderr."""
-        with patch(
-            "ltvm_pkg.deploy.run_ssh",
-            return_value=_fail(rc=1, stderr="no such dir"),
-        ):
-            with pytest.raises(RuntimeError, match="local.sh"):
-                deploy.configure_test_disks("10.0.0.1", 1, 1)
-
-
 # ── deploy_to_vm ─────────────────────────────────────────
 
 
@@ -285,7 +102,7 @@ class TestDeployToVm:
         ):
             with pytest.raises(RuntimeError, match="tar deploy failed"):
                 deploy.deploy_to_vm(vm, staging)
-        # The unload, then the read of cfg/local.sh's kept blocks.
+        # The unload, then the read of cfg/local.sh for what it keeps.
         assert ssh_cmds[0].endswith(deploy._UNLOAD_SCRIPT)
         assert ssh_cmds[1:] == [
             "cat /usr/lib64/lustre/tests/cfg/local.sh 2>/dev/null; true"
@@ -375,8 +192,7 @@ class TestDeployToVm:
         monkeypatch.setitem(vm_net.SESSIONS, vm.ssh_host, lost)
         with (
             patch.object(deploy, "unload_lustre"),
-            patch.object(deploy, "read_kept_blocks", return_value={}),
-            patch.object(deploy, "restore_kept_blocks"),
+            patch.object(deploy, "read_local_sh", return_value=""),
             patch.object(deploy, "_copy_all") as copy_all,
         ):
             deploy.deploy_to_vm(vm, staging, lnet=False)
@@ -397,35 +213,31 @@ class TestDeployToVm:
                 deploy.deploy_to_vm(vm, staging)
 
     def test_no_disks_skips_configure(self, staging: Path) -> None:
-        """A VM with no data disks never calls configure_test_disks."""
+        """Nothing is written for a VM with no data disks."""
         vm = _make_vm(mdt_disks=0, ost_disks=0)
         with (
             patch("ltvm_pkg.deploy._stream_tree"),
             patch("ltvm_pkg.deploy.run_ssh", return_value=_ok()),
-            patch("ltvm_pkg.deploy.configure_test_disks") as mock_cfg,
+            patch("ltvm_pkg.deploy.write_local_sh") as mock_cfg,
         ):
             deploy.deploy_to_vm(vm, staging)
             mock_cfg.assert_not_called()
 
     def test_disks_trigger_configure(self, staging: Path) -> None:
-        """VMs with data disks forward topology to configure_test_disks."""
+        """VMs with data disks have them in cfg/local.sh."""
         vm = _make_vm(mdt_disks=1, ost_disks=2, disk_size=12345)
         with (
             patch("ltvm_pkg.deploy._stream_tree"),
             patch("ltvm_pkg.deploy.run_ssh", return_value=_ok()),
-            patch("ltvm_pkg.deploy.configure_test_disks") as mock_cfg,
+            patch("ltvm_pkg.deploy.write_local_sh") as mock_cfg,
         ):
             deploy.deploy_to_vm(vm, staging, os_family="rhel")
-            mock_cfg.assert_called_once_with(
-                vm.ip,
-                1,
-                2,
-                12345,
-                os_family="rhel",
-                before="",
-                then="",
-                pi_vm=None,
-            )
+        mock_cfg.assert_called_once()
+        ip, family, blocks = mock_cfg.call_args.args
+        assert (ip, family) == (vm.ip, "rhel")
+        assert {b: text for b, text in blocks.items() if text} == {
+            local_sh.DISKS: local_sh.disks_block(vm)
+        }
 
     def test_userspace_only_skips_modules_and_depmod(
         self, staging: Path
@@ -952,6 +764,7 @@ class TestCmdDeployPerKernelStaging:
 
         def fake_deploy_to_vm(vm_arg, staging_arg, **kwargs):
             captured["staging"] = Path(staging_arg)
+            return {}
 
         with (
             patch.object(lustre_deploy, "TargetConfig", return_value=tc),
@@ -1363,6 +1176,7 @@ class TestCmdDeployUserspaceOnly:
         def fake_deploy_to_vm(vm_arg, staging_arg, **kwargs):
             captured.update(kwargs)
             captured["staging"] = Path(staging_arg)
+            return {}
 
         args = _deploy_args(
             vm="co1-uspace-ok",
@@ -1422,6 +1236,7 @@ class TestCmdDeployBundledSnapshot:
 
         def fake_deploy_to_vm(vm_arg, staging_arg, **kwargs):
             captured["staging"] = Path(staging_arg)
+            return {}
 
         args = _deploy_args(vm="co1-bundled", lustre_tree=None)
         import os as _os
@@ -1474,6 +1289,7 @@ class TestCmdDeployBundledSnapshot:
 
         def fake_deploy_to_vm(vm_arg, staging_arg, **kwargs):
             captured["staging"] = Path(staging_arg)
+            return {}
 
         args = _deploy_args(vm="co1-bundled98", lustre_tree=None)
         with (
@@ -1622,6 +1438,7 @@ class TestCmdDeployVariantPropagation:
 
         def fake_deploy_to_vm(vm_arg, staging_arg, **kwargs):
             captured["staging"] = Path(staging_arg)
+            return {}
 
         args = _deploy_args(vm="co1-mofed", lustre_tree=str(build_path))
         with (
@@ -1686,6 +1503,7 @@ class TestCmdDeployKernelMismatch:
 
         def fake_deploy_to_vm(vm_arg, staging_arg, **kwargs):
             captured["staging"] = Path(staging_arg)
+            return {}
 
         args = _deploy_args(vm="co1-altkern", lustre_tree=str(build_path))
         with (
@@ -2244,15 +2062,15 @@ class TestCmdDeployMountAndKver:
 
         orig = _VMI.update_deploy
 
-        def capture(self, epoch, build_path, kver, setup_source):
+        def capture(self, epoch, build_path, kver, *rest):
             update_calls.append({"kver": kver, "build_path": build_path})
-            return orig(self, epoch, build_path, kver, setup_source)
+            return orig(self, epoch, build_path, kver, *rest)
 
         with (
             patch.object(
                 lustre_deploy, "TargetConfig", return_value=_stub_tc()
             ),
-            patch("ltvm_pkg.lustre_deploy.deploy_to_vm"),
+            patch("ltvm_pkg.lustre_deploy.deploy_to_vm", return_value={}),
             patch(
                 "subprocess.run",
                 return_value=MagicMock(returncode=0, stdout=""),
@@ -2393,197 +2211,6 @@ class TestVerifyDeployedModules:
         assert "could not verify" in capsys.readouterr().err
 
 
-# ── configure_ram_osts ───────────────────────────────────
-
-
-class TestConfigureRamOsts:
-    """Ram-backed OSTs take the OST's backing store out of a benchmark."""
-
-    def _capture_script(
-        self,
-        count: int,
-        size_gb: int = 32,
-        ram_mdt: bool = False,
-        os_family: str = "rhel",
-    ) -> str:
-        captured: dict = {}
-
-        def fake_run_ssh(ip, script, timeout=30):
-            captured["script"] = script
-            return _ok()
-
-        with patch("ltvm_pkg.deploy.run_ssh", side_effect=fake_run_ssh):
-            deploy.configure_ram_osts(
-                "10.0.0.1",
-                count,
-                size_gb,
-                ram_mdt=ram_mdt,
-                os_family=os_family,
-            )
-        return captured["script"]
-
-    def test_osts_map_to_ram_devices_from_zero(self) -> None:
-        script = self._capture_script(count=4)
-        for n, dev in enumerate(("ram0", "ram1", "ram2", "ram3"), start=1):
-            assert f"OSTDEV{n}=/dev/{dev}" in script
-        assert "OSTCOUNT=${_ltvm_env_OSTCOUNT:-4}" in script
-
-    def test_mdt_untouched_by_default(self) -> None:
-        """Without --ram-mdt the MDT keeps whatever it had; emitting an
-        MDSDEV here would silently override the virtio mapping."""
-        script = self._capture_script(count=4)
-        assert "MDSDEV" not in script
-        assert "MDSCOUNT=${_ltvm_env_MDSCOUNT" not in script
-
-    def test_ram_mdt_takes_the_device_after_the_osts(self) -> None:
-        script = self._capture_script(count=4, ram_mdt=True)
-        assert "MDSDEV1=/dev/ram4" in script  # 0-3 are the OSTs
-        assert "rd_nr=$want_nr" in script
-
-    def test_size_is_converted_to_kib_for_brd(self) -> None:
-        """brd's rd_size is KiB; OSTSIZE is KB for the test framework."""
-        script = self._capture_script(count=2, size_gb=32)
-        assert "want_kb=33554432" in script  # 32 GiB in KiB
-        assert "OSTSIZE=33554432" in script
-
-    def test_stale_signatures_are_wiped(self) -> None:
-        """A ram device reloaded with a new geometry can still carry an
-        ldiskfs superblock, which mkfs.lustre then refuses."""
-        script = self._capture_script(count=2)
-        assert "wipefs -a /dev/ram$i" in script
-
-    def test_brd_only_reloaded_when_geometry_differs(self) -> None:
-        """An unconditional rmmod would fail on a mounted filesystem for
-        no reason."""
-        script = self._capture_script(count=2)
-        assert "have_nr" in script and "have_kb" in script
-        assert "-lt" in script  # count compare
-        assert "-ne" in script  # size compare
-
-    def test_in_use_brd_gives_an_actionable_message(self) -> None:
-        script = self._capture_script(count=2)
-        assert "unmount Lustre first" in script
-
-    def test_block_is_appended_not_replacing_the_virtio_one(self) -> None:
-        """cfg/local.sh is sourced, so later wins.  Appending keeps both
-        blocks visible, which matters when working out why an OST is not
-        where it was expected."""
-        script = self._capture_script(count=2)
-        assert ">> " in script  # append
-        # Only our own block is removed first, never ltvm's virtio block.
-        assert "RAM OST configuration" in script
-        assert "VM disk configuration" not in script
-
-    def test_failure_is_raised_with_output(self) -> None:
-        with patch(
-            "ltvm_pkg.deploy.run_ssh",
-            return_value=_fail(stderr="brd is in use; unmount Lustre first"),
-        ):
-            with pytest.raises(RuntimeError, match="unmount Lustre first"):
-                deploy.configure_ram_osts("10.0.0.1", 4, 32)
-
-
-class TestDeployRamOstWiring:
-    """deploy_to_vm must apply ram OSTs after the virtio block."""
-
-    def test_not_called_when_zero(self, staging: Path) -> None:
-        vm = _make_vm(mdt_disks=1, ost_disks=2)
-        with (
-            patch("ltvm_pkg.deploy._stream_tree"),
-            patch("ltvm_pkg.deploy.run_ssh", return_value=_ok()),
-            patch("ltvm_pkg.deploy.configure_test_disks"),
-            patch("ltvm_pkg.deploy.configure_ram_osts") as mock_ram,
-        ):
-            deploy.deploy_to_vm(vm, staging)
-            mock_ram.assert_not_called()
-
-    def test_forwarded_when_requested(self, staging: Path) -> None:
-        vm = _make_vm(mdt_disks=1, ost_disks=0)
-        with (
-            patch("ltvm_pkg.deploy._stream_tree"),
-            patch("ltvm_pkg.deploy.run_ssh", return_value=_ok()),
-            patch("ltvm_pkg.deploy.configure_test_disks"),
-            patch("ltvm_pkg.deploy.configure_ram_osts") as mock_ram,
-        ):
-            deploy.deploy_to_vm(
-                vm, staging, ram_osts=8, ram_ost_size_gb=16, ram_mdt=True
-            )
-            mock_ram.assert_called_once_with(
-                vm.ip, 8, 16, ram_mdt=True, os_family="rhel"
-            )
-
-    def test_ram_runs_after_virtio(self, staging: Path) -> None:
-        """Order is load-bearing: the ram block must be appended after
-        the virtio one or `source cfg/local.sh` takes the wrong devices."""
-        calls: list[str] = []
-        vm = _make_vm(mdt_disks=1, ost_disks=2)
-        with (
-            patch("ltvm_pkg.deploy._stream_tree"),
-            patch("ltvm_pkg.deploy.run_ssh", return_value=_ok()),
-            patch(
-                "ltvm_pkg.deploy.configure_test_disks",
-                side_effect=lambda *a, **k: calls.append("virtio"),
-            ),
-            patch(
-                "ltvm_pkg.deploy.configure_ram_osts",
-                side_effect=lambda *a, **k: calls.append("ram"),
-            ),
-        ):
-            deploy.deploy_to_vm(vm, staging, ram_osts=4)
-        assert calls == ["virtio", "ram"], calls
-
-
-# ── --ost-count ──────────────────────────────────────────
-
-
-class _Sandbox:
-    """Runs what configure_ost_count sends over ssh in a local tree."""
-
-    def __init__(self, root: Path) -> None:
-        self.root = root
-        self.cfg = root / "usr/lib64/lustre/tests/cfg/local.sh"
-        self.cfg.parent.mkdir(parents=True)
-        self.files = root / "ost-files"
-        self.scripts: list[str] = []
-        self.stdout: list[str] = []
-
-    def local(self, script: str) -> str:
-        return (
-            script.replace(deploy.OST_FILE_DIR, str(self.files))
-            .replace("/usr/lib64/lustre", str(self.root / "usr/lib64/lustre"))
-            .replace("/tmp/.ltvm-", str(self.root / ".ltvm-"))
-        )
-
-    def run_ssh(self, ip, script, timeout=30):
-        self.scripts.append(script)
-        r = subprocess.run(
-            ["bash", "-c", self.local(script)], capture_output=True, text=True
-        )
-        self.stdout.append(r.stdout)
-        return r
-
-    def source(self, expr: str, env: dict[str, str] | None = None) -> str:
-        return subprocess.run(
-            ["bash", "-c", f". {self.cfg}; echo {expr}"],
-            capture_output=True,
-            text=True,
-            check=True,
-            env=env,
-        ).stdout.strip()
-
-
-@pytest.fixture
-def sandbox(tmp_path: Path) -> Any:
-    box = _Sandbox(tmp_path)
-    with (
-        patch("ltvm_pkg.deploy.run_ssh", side_effect=box.run_ssh),
-        # The host's free space must not decide these tests.
-        patch.object(deploy, "OST_FILE_RESERVE_KB", 0),
-        patch.object(deploy, "OST_FILE_MIN_KB", 1024),
-    ):
-        yield box
-
-
 class TestOstFileKb:
     """The size of each file-backed OST."""
 
@@ -2602,222 +2229,6 @@ class TestOstFileKb:
     def test_too_small_is_zero(self) -> None:
         space = deploy.OST_FILE_RESERVE_KB + 6 * 100 * 1024
         assert deploy.ost_file_kb(space, 6, 512000) == 0
-
-
-class TestConfigureOstCount:
-    """configure_ost_count writes the OST count block into cfg/local.sh."""
-
-    def _scripts(
-        self, count: int, ost_disks: int = 2, free_kb: int = 8 << 20, **kw
-    ) -> list[str]:
-        scripts: list[str] = []
-
-        def fake_run_ssh(ip, script, timeout=30):
-            scripts.append(script)
-            return _ok(stdout=f"{free_kb} 0\n")
-
-        with patch("ltvm_pkg.deploy.run_ssh", side_effect=fake_run_ssh):
-            deploy.configure_ost_count(
-                "10.0.0.1", count, ost_disks, 500 * 1024 * 1024, **kw
-            )
-        return scripts
-
-    def test_osts_past_the_disks_are_files(self) -> None:
-        block = self._scripts(8)[-1]
-        assert "OSTCOUNT=${_ltvm_env_OSTCOUNT:-8}" in block
-        for n in range(3, 9):
-            assert f"OSTDEV{n}={deploy.OST_FILE_DIR}/ost{n}" in block
-        # The disk block keeps OSTDEV1 and OSTDEV2.
-        assert "OSTDEV1=" not in block and "OSTDEV2=" not in block
-        assert "OSTSIZE=512000" in block
-
-    def test_size_shrinks_to_fit_the_root_disk(self) -> None:
-        free = deploy.OST_FILE_RESERVE_KB + 6 * 400 * 1024
-        block = self._scripts(8, free_kb=free)[-1]
-        assert f"OSTSIZE={400 * 1024}" in block
-
-    def test_too_little_space_is_refused(self) -> None:
-        free = deploy.OST_FILE_RESERVE_KB + 6 * 10 * 1024
-        with pytest.raises(RuntimeError, match="--root-size"):
-            self._scripts(8, free_kb=free)
-
-    def test_no_files_within_the_disks(self) -> None:
-        block = self._scripts(1)[-1]
-        assert "OSTCOUNT=${_ltvm_env_OSTCOUNT:-1}" in block
-        assert "OSTDEV" not in block and "OSTSIZE" not in block
-
-    def test_userspace_only_removes_no_files(self) -> None:
-        """Lustre may still be running on them."""
-        probe = self._scripts(8, prune=False)[0]
-        assert "rm -f" not in probe
-
-    def test_zero_removes_the_block(self) -> None:
-        scripts = self._scripts(0)
-        assert "rm -f" in scripts[0]
-        assert "OSTCOUNT" not in scripts[-1]
-        assert (
-            f"/^{deploy.OST_COUNT_BEGIN}/,/^{deploy.OST_COUNT_END}/d"
-            in (scripts[-1])
-        )
-
-    def test_debian_libdir(self) -> None:
-        block = self._scripts(4, os_family="debian")[-1]
-        assert "/usr/lib/lustre/tests/cfg/local.sh" in block
-        assert "/usr/lib64/" not in block
-
-
-@needs_gnu_sed
-class TestOstCountInLocalSh:
-    """The block, run for real against a cfg/local.sh."""
-
-    _DISKS = (
-        "OSTCOUNT=${OSTCOUNT:-2}\n"
-        "# --- VM disk configuration (generated by ltvm deploy) ---\n"
-        "OSTSIZE=512000\n"
-        "OSTCOUNT=${_ltvm_env_OSTCOUNT:-2}\n"
-        "OSTDEV1=/dev/vdc\n"
-        "OSTDEV2=/dev/vdd\n"
-        "# --- END VM disk configuration ---\n"
-    )
-
-    def _configure(self, box: _Sandbox, count: int, **kw: Any) -> None:
-        deploy.configure_ost_count(
-            "10.0.0.1", count, 2, 500 * 1024 * 1024, **kw
-        )
-
-    def test_sourcing_gives_the_count_and_the_files(
-        self, sandbox: _Sandbox
-    ) -> None:
-        sandbox.cfg.write_text(self._DISKS)
-        self._configure(sandbox, 8)
-        assert sandbox.source("$OSTCOUNT") == "8"
-        assert sandbox.source("$OSTDEV2") == "/dev/vdd"
-        assert sandbox.source("$OSTDEV8") == str(sandbox.files / "ost8")
-        assert sandbox.source("$OSTSIZE") == "512000"
-        assert sandbox.files.is_dir()
-
-    def test_environment_count_still_wins(self, sandbox: _Sandbox) -> None:
-        sandbox.cfg.write_text(self._DISKS)
-        self._configure(sandbox, 8)
-        env = {"PATH": "/usr/bin:/bin", "OSTCOUNT": "3"}
-        assert sandbox.source("$OSTCOUNT", env) == "3"
-
-    def test_llmount_rewriting_the_disk_block_keeps_it(
-        self, sandbox: _Sandbox
-    ) -> None:
-        """llmount and `suite run` rewrite the disk block; the count
-        must survive them, as it survives a plain redeploy."""
-        sandbox.cfg.write_text(self._DISKS)
-        self._configure(sandbox, 8)
-        deploy.configure_test_disks("10.0.0.1", 1, 2, 500 * 1024 * 1024)
-        assert sandbox.source("$OSTCOUNT") == "8"
-        body = sandbox.cfg.read_text()
-        assert body.count(deploy.OST_COUNT_BEGIN) == 1
-
-    def test_a_new_count_replaces_the_old(self, sandbox: _Sandbox) -> None:
-        sandbox.cfg.write_text(self._DISKS)
-        self._configure(sandbox, 8)
-        (sandbox.files / "ost8").write_text("x")
-        self._configure(sandbox, 4)
-        assert sandbox.source("$OSTCOUNT") == "4"
-        assert sandbox.source("${OSTDEV8:-unset}") == "unset"
-        assert sandbox.cfg.read_text().count(deploy.OST_COUNT_BEGIN) == 1
-        assert not (sandbox.files / "ost8").exists()
-
-    def test_zero_goes_back_to_the_disks(self, sandbox: _Sandbox) -> None:
-        sandbox.cfg.write_text(self._DISKS)
-        self._configure(sandbox, 8)
-        (sandbox.files / "ost3").write_text("x")
-        self._configure(sandbox, 0)
-        assert sandbox.source("$OSTCOUNT") == "2"
-        assert deploy.OST_COUNT_BEGIN not in sandbox.cfg.read_text()
-        assert not (sandbox.files / "ost3").exists()
-
-    def test_kept_files_survive_userspace_only(self, sandbox: _Sandbox) -> None:
-        sandbox.cfg.write_text(self._DISKS)
-        self._configure(sandbox, 8)
-        (sandbox.files / "ost8").write_text("x")
-        self._configure(sandbox, 4, prune=False)
-        assert (sandbox.files / "ost8").exists()
-
-    def test_a_ram_ost_block_is_dropped(self, sandbox: _Sandbox) -> None:
-        """Appended after ours, it would otherwise keep winning."""
-        sandbox.cfg.write_text(
-            self._DISKS
-            + "\n# --- RAM OST configuration (generated by ltvm deploy) ---\n"
-            "OSTCOUNT=4\nOSTDEV1=/dev/ram0\n"
-            "# --- END RAM OST configuration ---\n"
-        )
-        self._configure(sandbox, 8)
-        assert "RAM OST" not in sandbox.cfg.read_text()
-        assert sandbox.source("$OSTDEV1") == "/dev/vdc"
-        assert sandbox.source("$OSTCOUNT") == "8"
-
-    def test_space_counts_files_about_to_be_reformatted(
-        self, sandbox: _Sandbox
-    ) -> None:
-        """mkfs.lustre recreates a file-backed target empty, so what a
-        kept file holds now is space it may use again."""
-        sandbox.files.mkdir()
-        (sandbox.files / "ost3").write_bytes(b"x" * (64 * 1024))
-        (sandbox.files / "ost9").write_bytes(b"x" * (64 * 1024))
-        free = deploy.prepare_ost_files("10.0.0.1", [3], prune=True)
-        avail, used = (int(x) for x in sandbox.stdout[-1].split())
-        assert used >= 64
-        assert free == avail + used
-        assert (sandbox.files / "ost3").exists()
-        assert not (sandbox.files / "ost9").exists()
-
-
-class TestDeployOstCountWiring:
-    """deploy_to_vm applies --ost-count after the disk block."""
-
-    def test_not_called_when_unset(self, staging: Path) -> None:
-        vm = _make_vm(mdt_disks=1, ost_disks=2)
-        with (
-            patch("ltvm_pkg.deploy._stream_tree"),
-            patch("ltvm_pkg.deploy.run_ssh", return_value=_ok()),
-            patch("ltvm_pkg.deploy.configure_test_disks"),
-            patch("ltvm_pkg.deploy.configure_ost_count") as mock_cnt,
-        ):
-            deploy.deploy_to_vm(vm, staging)
-        mock_cnt.assert_not_called()
-
-    def test_zero_is_passed_on(self, staging: Path) -> None:
-        """0 is a request (back to the disks), not "unset"."""
-        vm = _make_vm(mdt_disks=1, ost_disks=2)
-        with (
-            patch("ltvm_pkg.deploy._stream_tree"),
-            patch("ltvm_pkg.deploy.run_ssh", return_value=_ok()),
-            patch("ltvm_pkg.deploy.configure_test_disks"),
-            patch("ltvm_pkg.deploy.configure_ost_count") as mock_cnt,
-        ):
-            deploy.deploy_to_vm(vm, staging, ost_count=0)
-        assert mock_cnt.call_args.args[1] == 0
-
-    def test_after_the_disks_and_pruning_only_with_modules(
-        self, staging: Path
-    ) -> None:
-        calls: list[str] = []
-        vm = _make_vm(mdt_disks=1, ost_disks=2, disk_size=12345)
-        with (
-            patch("ltvm_pkg.deploy._stream_tree"),
-            patch("ltvm_pkg.deploy.run_ssh", return_value=_ok()),
-            patch(
-                "ltvm_pkg.deploy.configure_test_disks",
-                side_effect=lambda *a, **k: calls.append("disks"),
-            ),
-            patch(
-                "ltvm_pkg.deploy.configure_ost_count",
-                side_effect=lambda *a, **k: calls.append("count"),
-            ) as mock_cnt,
-        ):
-            deploy.deploy_to_vm(vm, staging, ost_count=8)
-            assert mock_cnt.call_args.kwargs["prune"] is True
-            deploy.deploy_to_vm(vm, staging, ost_count=8, userspace_only=True)
-            assert mock_cnt.call_args.kwargs["prune"] is False
-        assert calls[:2] == ["disks", "count"]
-        assert mock_cnt.call_args.args == (vm.ip, 8, 2, 12345)
 
 
 class TestCmdDeployOstCount:
@@ -2920,161 +2331,6 @@ class TestTargetsUnformatted:
             deploy, "run_ssh", side_effect=subprocess.TimeoutExpired("ssh", 15)
         ):
             assert not deploy.targets_unformatted(vm)
-
-
-class TestKeptBlocks:
-    """A deploy streams the staging's stock cfg/local.sh over the VM's;
-    the OST count, FSTYPE and cluster blocks come back unless the deploy
-    set them again.  Run for real against a cfg/local.sh."""
-
-    STOCK = "OSTCOUNT=${OSTCOUNT:-2}\nFSTYPE=${FSTYPE:-ldiskfs}\n"
-    IP = "10.0.0.1"
-    SIZE = 500 * 1024 * 1024
-
-    def _deployed(self, box: _Sandbox) -> None:
-        box.cfg.write_text(self.STOCK)
-        deploy.configure_test_disks(self.IP, 1, 2, self.SIZE)
-        deploy.configure_ost_count(self.IP, 8, 2, self.SIZE)
-        deploy.configure_fstype(self.IP, "zfs")
-
-    def _redeploy(self, box: _Sandbox, skip: set[str] | None = None) -> None:
-        kept = deploy.read_kept_blocks(self.IP)
-        box.cfg.write_text(self.STOCK)
-        deploy.configure_test_disks(self.IP, 1, 2, self.SIZE)
-        deploy.restore_kept_blocks(self.IP, kept, skip or set())
-
-    def test_a_plain_redeploy_keeps_count_and_fstype(
-        self, sandbox: _Sandbox
-    ) -> None:
-        """Regression: --userspace-only after --ost-count 8 --zfs left
-        OSTCOUNT 4 and FSTYPE ldiskfs on a mounted 8-OST ZFS fs."""
-        self._deployed(sandbox)
-        self._redeploy(sandbox)
-        assert sandbox.source("$OSTCOUNT") == "8"
-        assert sandbox.source("$OSTDEV8") == str(sandbox.files / "ost8")
-        assert sandbox.source("$FSTYPE") == "zfs"
-        body = sandbox.cfg.read_text()
-        assert body.count(deploy.OST_COUNT_BEGIN) == 1
-        assert body.count(deploy.FSTYPE_BEGIN) == 1
-
-    def test_a_failed_read_does_not_lose_them(self) -> None:
-        """Taken as no blocks, a deploy would go on and drop them."""
-        r = subprocess.CompletedProcess([], 255, "", "No route to host")
-        with (
-            patch("ltvm_pkg.deploy.run_ssh", return_value=r),
-            pytest.raises(RuntimeError, match="No route to host"),
-        ):
-            deploy.read_kept_blocks(self.IP)
-
-    def test_what_the_deploy_set_is_not_put_back(
-        self, sandbox: _Sandbox
-    ) -> None:
-        self._deployed(sandbox)
-        kept = deploy.read_kept_blocks(self.IP)
-        sandbox.cfg.write_text(self.STOCK)
-        deploy.configure_fstype(self.IP, "ldiskfs")
-        deploy.restore_kept_blocks(self.IP, kept, {deploy.FSTYPE_BEGIN})
-        assert sandbox.source("$FSTYPE") == "ldiskfs"
-        assert sandbox.source("$OSTCOUNT") == "8"
-
-    def test_the_environment_picks_the_backend(self, sandbox: _Sandbox) -> None:
-        """Regression: `FSTYPE=ldiskfs conf-sanity.sh` formatted ZFS."""
-        self._deployed(sandbox)
-        env = {"PATH": "/usr/bin:/bin", "FSTYPE": "ldiskfs"}
-        assert sandbox.source("$FSTYPE", env) == "ldiskfs"
-        assert sandbox.source("$FSTYPE") == "zfs"
-
-    def test_an_older_pinned_fstype_comes_back_overridable(
-        self, sandbox: _Sandbox
-    ) -> None:
-        sandbox.cfg.write_text(
-            self.STOCK + "\n# --- FSTYPE (generated by ltvm deploy) ---\n"
-            "FSTYPE=zfs\n# --- END FSTYPE ---\n"
-        )
-        self._redeploy(sandbox)
-        env = {"PATH": "/usr/bin:/bin", "FSTYPE": "ldiskfs"}
-        assert sandbox.source("$FSTYPE") == "zfs"
-        assert sandbox.source("$FSTYPE", env) == "ldiskfs"
-
-    def test_an_older_environment_block_is_replaced(
-        self, sandbox: _Sandbox
-    ) -> None:
-        sandbox.cfg.write_text(
-            f"{deploy.ENV_SAVE_BEGIN} ---\n"
-            "_ltvm_env_MDSCOUNT=${MDSCOUNT-}\n"
-            "_ltvm_env_OSTCOUNT=${OSTCOUNT-}\n"
-            f"{deploy.ENV_SAVE_END} ---\n" + self.STOCK
-        )
-        deploy.configure_fstype(self.IP, "zfs")
-        body = sandbox.cfg.read_text()
-        assert body.startswith(deploy.ENV_SAVE_BEGIN)
-        assert body.count(deploy.ENV_SAVE_BEGIN) == 1
-        env = {"PATH": "/usr/bin:/bin", "FSTYPE": "ldiskfs"}
-        assert sandbox.source("$FSTYPE", env) == "ldiskfs"
-
-    def test_the_cluster_block_is_kept(self, sandbox: _Sandbox) -> None:
-        """Regression: a single-node deploy to a cluster member dropped
-        its cluster block, and cluster llmount then formatted a
-        single-node filesystem on the first client."""
-        from ltvm_pkg.vm_cluster import CLUSTER_BLOCK_BEGIN, CLUSTER_BLOCK_END
-
-        sandbox.cfg.write_text(
-            self.STOCK + f"{CLUSTER_BLOCK_BEGIN} (generated) ---\n"
-            "mds_HOST=co1-mds\nPDSH='pdsh -S -Rssh -w'\n"
-            f"{CLUSTER_BLOCK_END} ---\n"
-        )
-        self._redeploy(sandbox)
-        assert sandbox.source("$mds_HOST") == "co1-mds"
-        assert sandbox.source('"$PDSH"') == "pdsh -S -Rssh -w"
-
-    def test_nothing_to_keep_sends_nothing(self) -> None:
-        with patch("ltvm_pkg.deploy.run_ssh") as ssh:
-            deploy.restore_kept_blocks(self.IP, {}, set())
-        ssh.assert_not_called()
-
-
-class TestDeployKeepsBlocks:
-    """deploy_to_vm reads the blocks before the stream and restores
-    those it did not write."""
-
-    def _deploy(self, staging: Path, **kw: Any) -> tuple[list[str], Any]:
-        calls: list[str] = []
-        vm = _make_vm(mdt_disks=1, ost_disks=2)
-        with (
-            patch("ltvm_pkg.deploy.run_ssh", return_value=_ok()),
-            patch(
-                "ltvm_pkg.deploy._stream_tree",
-                side_effect=lambda *a, **k: calls.append("stream"),
-            ),
-            patch(
-                "ltvm_pkg.deploy.read_kept_blocks",
-                side_effect=lambda *a: calls.append("read") or {"b": "x"},
-            ),
-            patch("ltvm_pkg.deploy.configure_test_disks"),
-            patch("ltvm_pkg.deploy.configure_ost_count"),
-            patch("ltvm_pkg.deploy.configure_fstype"),
-            patch("ltvm_pkg.deploy.verify_deployed_modules"),
-            patch("ltvm_pkg.deploy.restore_kept_blocks") as restore,
-        ):
-            deploy.deploy_to_vm(vm, staging, **kw)
-        return calls, restore
-
-    def test_read_before_the_stream(self, staging: Path) -> None:
-        calls, restore = self._deploy(staging, userspace_only=True)
-        assert calls == ["read", "stream"]
-        assert restore.call_args.args[1:] == ({"b": "x"}, set())
-
-    def test_what_was_set_is_skipped(self, staging: Path) -> None:
-        _, restore = self._deploy(staging, ost_count=4, fstype="ldiskfs")
-        assert restore.call_args.args[2] == {
-            deploy.OST_COUNT_BEGIN,
-            deploy.FSTYPE_BEGIN,
-        }
-
-    def test_ram_osts_outrank_a_kept_count(self, staging: Path) -> None:
-        with patch("ltvm_pkg.deploy.configure_ram_osts"):
-            _, restore = self._deploy(staging, ram_osts=2)
-        assert restore.call_args.args[2] == {deploy.OST_COUNT_BEGIN}
 
 
 class TestAusterWrapper:
@@ -3201,149 +2457,6 @@ class TestTarCreateArgv:
         assert "./lib/modules/5.14/libcfs.ko" in names.split()
         assert "._" not in names
         assert b"LIBARCHIVE.xattr" not in out
-
-
-class TestSingleLnet:
-    """A single VM whose LNet is not tcp on eth0 gets NETTYPE and MGSNID
-    from its lnet.conf, as a cluster's MGS does."""
-
-    ADDRS = (
-        "1: lo    inet 127.0.0.1/8 scope host lo\n"
-        "2: eth0    inet 192.168.100.50/24 brd 192.168.100.255 scope global\n"
-    )
-
-    def _run(self, networks: str) -> list[str]:
-        sent: list[str] = []
-
-        def fake(ip, script, timeout=30):
-            sent.append(script)
-            if len(sent) == 1:
-                return _ok(stdout=f"{networks}\n--\n{self.ADDRS}")
-            return _ok()
-
-        with patch("ltvm_pkg.deploy.run_ssh", side_effect=fake):
-            deploy.configure_single_lnet("192.168.100.50")
-        return sent
-
-    def test_shmrdma_vm_mounts_over_o2ib(self) -> None:
-        probe, script = self._run("o2ib0(eth0)")
-        assert "lnet.conf" in probe
-        assert "\nNETTYPE=o2ib\nMGSNID=192.168.100.50@o2ib\n" in script
-        # rewritten, not stacked, on every deploy
-        assert f"/^{deploy.LNET_BEGIN}/,/^{deploy.LNET_END}/d" in script
-
-    @needs_gnu_sed
-    @pytest.mark.parametrize(
-        ("env", "net"),
-        [
-            ({}, "o2ib 10.0.0.9@o2ib"),
-            ({"NETTYPE": "o2ib"}, "o2ib 10.0.0.9@o2ib"),
-            ({"NETTYPE": "tcp"}, "tcp vm@tcp"),
-            ({"MGSNID": "10.9.9.9@tcp5"}, "tcp 10.9.9.9@tcp5"),
-            (
-                {"NETTYPE": "o2ib3", "MGSNID": "10.9.9.9@o2ib3"},
-                "o2ib3 10.9.9.9@o2ib3",
-            ),
-        ],
-    )
-    def test_the_environment_wins(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-        env: dict[str, str],
-        net: str,
-    ) -> None:
-        """Regression: `suite run --env NETTYPE=` was put back to the
-        VM's own net."""
-        monkeypatch.setattr(deploy, "lustre_libdir", lambda _: str(tmp_path))
-        cfg = tmp_path / "tests/cfg/local.sh"
-        cfg.parent.mkdir(parents=True)
-        # The stock lines.
-        cfg.write_text(
-            "NETTYPE=${NETTYPE:-tcp}\nMGSNID=${MGSNID:-vm@$NETTYPE}\n"
-        )
-        addr = "2: eth0    inet 10.0.0.9/24 brd 10.0.0.255 scope global\n"
-        for _ in range(2):
-            script = deploy.lnet_script(
-                f"o2ib0(eth0)\n--\n{addr}", "rhel", required=True
-            )
-            subprocess.run(["bash", "-c", script], check=True)
-        text = cfg.read_text()
-        assert text.count(deploy.LNET_BEGIN) == 1
-        r = subprocess.run(
-            ["bash", "-c", f". {cfg}; echo $NETTYPE $MGSNID"],
-            env={"PATH": os.environ["PATH"], **env},
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        assert r.stdout.strip() == net
-
-        # What is there already is not written again.
-        now = text[text.index(deploy.LNET_BEGIN) :]
-        said = f"o2ib0(eth0)\n--\n{addr}{deploy._LNET_NOW}\n{now}"
-        assert deploy.lnet_script(said, "rhel", required=True) == ""
-
-    def test_cluster_member_left_alone(self) -> None:
-        from ltvm_pkg.vm_cluster import CLUSTER_BLOCK_BEGIN
-
-        # A member's lnet.conf is not even parsed: one the probe cannot
-        # read must not fail its deploy.
-        with patch(
-            "ltvm_pkg.deploy.run_ssh",
-            return_value=_ok(stdout=f"{deploy._CLUSTER_MEMBER}\n"),
-        ) as ssh:
-            deploy.configure_single_lnet("192.168.100.50")
-        assert ssh.call_count == 1
-        probe = ssh.call_args.args[1]
-        guard = f"grep -q '^{CLUSTER_BLOCK_BEGIN}'"
-        assert probe.index(guard) < probe.index("lnet.conf")
-
-    def test_passthrough_hca_takes_its_netdev_address(self) -> None:
-        # The passthrough resolver names the HCA; its address is on the
-        # netdev sysfs lists under the HCA's PCI device.
-        out = (
-            "o2ib0(mlx5_0)\n--\n"
-            f"{self.ADDRS}"
-            "3: eth1    inet 10.0.0.7/24 scope global eth1\n"
-            "-- ibdev\n/sys/class/infiniband/mlx5_0/device/net/eth1\n"
-        )
-        with patch(
-            "ltvm_pkg.deploy.run_ssh", return_value=_ok(stdout=out)
-        ) as s:
-            deploy.configure_single_lnet("192.168.100.50")
-        assert "MGSNID=10.0.0.7@o2ib" in s.call_args.args[1]
-
-    def test_no_address_is_an_error(self) -> None:
-        with (
-            patch(
-                "ltvm_pkg.deploy.run_ssh",
-                return_value=_ok(stdout="o2ib0(eth1)\n--\n"),
-            ),
-            pytest.raises(RuntimeError, match="no IPv4 address on eth1"),
-        ):
-            deploy.configure_single_lnet("192.168.100.50")
-
-    def test_not_required_warns_and_keeps_the_stock_file(
-        self, capsys: pytest.CaptureFixture[str]
-    ) -> None:
-        for r in (
-            _ok(stdout="o2ib0(eth1)\n--\n"),
-            MagicMock(returncode=255, stdout="", stderr="no route"),
-        ):
-            with patch("ltvm_pkg.deploy.run_ssh", return_value=r) as ssh:
-                deploy.configure_single_lnet("192.168.100.50", required=False)
-            assert ssh.call_count == 1
-            assert "as shipped" in capsys.readouterr().err
-
-    def test_only_vms_with_their_own_lnet(self) -> None:
-        plain = VMInfo(name="co1-a", ip="192.168.100.50")
-        assert not deploy.uses_own_lnet(plain)
-        plain.shmrdma = "auto"
-        assert deploy.uses_own_lnet(plain)
-        assert deploy.uses_own_lnet(
-            VMInfo(name="co1-b", ip="192.168.100.51", nics=[NicSpec("tcp")])
-        )
 
 
 class TestCmdDeployKernelConfig:
