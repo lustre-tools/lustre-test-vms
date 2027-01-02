@@ -20,6 +20,8 @@ import pytest
 
 from ltvm_pkg.vm_state import ClusterInfo, ClusterNotFound
 
+pytestmark = pytest.mark.usefixtures("no_container_image")
+
 # ── fixtures ──────────────────────────────────────────────────────────────────
 
 

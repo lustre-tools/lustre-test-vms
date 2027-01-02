@@ -6,6 +6,7 @@ import contextlib
 import errno
 import functools
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -211,6 +212,8 @@ HOST_TOOLS = (
     *("kill", "pkill", "killall", "ssh", "scp", "pdsh"),
     *("ping", "arping"),
 )
+# A Mac tells what CPU it has through sysctl; only a setting is refused.
+SYSCTL_SETS = re.compile(r"=|^-[a-z]*[wpf]|^--(write|load|system)")
 SYSTEM_BIN = {"/bin", "/sbin", "/usr/bin", "/usr/sbin", "/usr/local/bin"}
 
 
@@ -223,10 +226,18 @@ def _refused(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
     said.touch()
     bin_dir = root / "bin"
     bin_dir.mkdir()
+    sysctl = shutil.which("sysctl")
     for tool in HOST_TOOLS:
         file = bin_dir / tool
+        read = ""
+        if tool == "sysctl" and sysctl:
+            sets = shlex.quote(SYSCTL_SETS.pattern)
+            read = (
+                f"printf '%s\\n' \"$@\" | grep -qE {sets} ||"
+                f' exec {sysctl} "$@"\n'
+            )
         file.write_text(
-            f'#!/bin/sh\necho "{tool} $*" >> {shlex.quote(str(said))}\n'
+            f'#!/bin/sh\n{read}echo "{tool} $*" >> {shlex.quote(str(said))}\n'
             f'echo "{tool}: not in a unit test" >&2\nexit 97\n'
         )
         file.chmod(0o755)
@@ -278,7 +289,13 @@ def _leave_the_host_alone(
         if Path(name).name in refused and not kw.get("shell"):
             path = (kw.get("env") or os.environ).get("PATH")
             found = Path(shutil.which(name, path=path) or name)
-            if str(found.parent) in SYSTEM_BIN | {str(_refused.parent / "bin")}:
+            words = [] if one else [os.fsdecode(arg) for arg in args[1:]]
+            reads = found.name == "sysctl" and not any(
+                map(SYSCTL_SETS.search, words)
+            )
+            if not reads and str(found.parent) in SYSTEM_BIN | {
+                str(_refused.parent / "bin")
+            }:
                 refuse(name if one else shlex.join(map(os.fsdecode, args)))
         popen_init(self, args, *pos, **kw)
 
@@ -304,6 +321,15 @@ def _leave_the_host_alone(
         f.seek(before)
         tried += f.read().splitlines()
     assert not tried, f"this test reached the host: {tried}"
+
+
+@pytest.fixture
+def no_container_image(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Podman has no build container.  For tests that build for x86_64: on
+    an arm64 host that is a cross build, which looks for its image."""
+    monkeypatch.setattr(
+        "ltvm_pkg.release_package.container_image_id", _returns(None)
+    )
 
 
 @pytest.fixture(autouse=True)
