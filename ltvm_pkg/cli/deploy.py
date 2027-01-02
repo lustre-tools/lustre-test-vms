@@ -46,13 +46,6 @@ def add_deploy_parser(sub: Subparsers, shared: ParentParsers) -> None:
         "also accepts --target",
     )
     _dep_target.completer = complete_targets  # type: ignore[attr-defined]
-    sp.add_argument(
-        "--lustre-tree",
-        "--build",
-        default=None,
-        help="Path to Lustre source tree "
-        "(default: bundled fetch output, else cwd)",
-    )
     add_options(sp, DEPLOY_OPTIONS, whiteouts=VM_WHITEOUTS)
     _dep_tflag = sp.add_argument(
         "--target",

@@ -40,7 +40,6 @@ from ltvm_pkg.completion import (
     complete_cluster_members,
     complete_cluster_specs,
     complete_clusters,
-    complete_directories,
     complete_targets,
 )
 from ltvm_pkg.deploy_options import CLUSTER_WHITEOUTS, DEPLOY_OPTIONS
@@ -679,14 +678,6 @@ def _add_deploy_parser(
     )
     _cdpl_name = cdpl.add_argument("name", help="Cluster name")
     _cdpl_name.completer = complete_clusters  # type: ignore[attr-defined]
-    _cdpl_build = cdpl.add_argument(
-        "--build",
-        "--lustre-tree",
-        dest="lustre_source",
-        default=None,
-        help="Lustre source tree to build and deploy (default: cwd)",
-    )
-    _cdpl_build.completer = complete_directories  # type: ignore[attr-defined]
     add_options(cdpl, DEPLOY_OPTIONS, cluster=True, whiteouts=CLUSTER_WHITEOUTS)
     cdpl.set_defaults(func=cmd_cluster_deploy)
 

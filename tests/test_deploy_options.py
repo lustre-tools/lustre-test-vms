@@ -39,8 +39,6 @@ def _given(*words: str) -> MountOptions:
 
 def test_both_deploys_take_every_option_or_say_why_not() -> None:
     vm, cluster = _options("deploy-lustre"), _options("cluster", "deploy")
-    # The same flags; the handlers call it by two names.
-    cluster["lustre_tree"] = cluster.pop("lustre_source")
     names = {option.name for option in DEPLOY_OPTIONS}
     assert names - vm.keys() == VM_WHITEOUTS.keys()
     assert names - cluster.keys() == CLUSTER_WHITEOUTS.keys()

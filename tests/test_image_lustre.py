@@ -58,7 +58,7 @@ class TestCli:
         ns = h.call_args.args[0]
         assert ns.image_lustre is True
         assert ns.mount is True
-        assert ns.lustre_source is None
+        assert ns.lustre_tree is None
 
     def test_create_mount_needs_image_lustre(
         self, capsys: pytest.CaptureFixture[str]
@@ -101,7 +101,7 @@ def _deploy_ns(**kw: Any) -> argparse.Namespace:
         "name": "co9",
         "image_lustre": True,
         "mount": False,
-        "lustre_source": None,
+        "lustre_tree": None,
     }
     base.update(kw)
     return argparse.Namespace(**base)
@@ -111,7 +111,7 @@ class TestDeploy:
     @pytest.mark.parametrize(
         "kw,flag",
         [
-            ({"lustre_source": "/t"}, "--build"),
+            ({"lustre_tree": "/t"}, "--build"),
             ({"userspace_only": True}, "--userspace-only"),
             ({"client_only": True}, "--client-only"),
             ({"zfs": True}, "--zfs"),

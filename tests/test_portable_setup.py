@@ -431,6 +431,28 @@ def test_invalid_reproducer(doc: Record, name: str, data: str) -> None:
         validate(doc)
 
 
+@pytest.mark.parametrize("kind", ["vm", "cluster"])
+@pytest.mark.parametrize("named", [True, False])
+def test_a_fetched_lustre_is_not_taken_for_the_current_directory(
+    monkeypatch: pytest.MonkeyPatch, kind: str, named: bool
+) -> None:
+    """A deploy that names no tree builds the one that it is run in."""
+    doc = {
+        "kind": kind,
+        "filesystem": {"backend": "ldiskfs", "mounted": False},
+        "builds": {"b": {"lustre": {"kind": "bundled"}}},
+    }
+    trees = {"b": Path("/t")} if named else {}
+    (cmd,) = imp.deploy_commands(doc, [], "x", {}, trees)
+    ran = []
+    monkeypatch.setattr(
+        subprocess, "run", lambda argv, **kw: ran.append(kw["cwd"])
+    )
+    imp._run(cmd)
+    imp._run(["create", "x"])
+    assert ran == [None if named else "/", None]
+
+
 def test_includes_are_bounded_and_scoped(vm: VMInfo, tmp_path: Path) -> None:
     parser = ltvm.build_parser()
     large = tmp_path / "large"

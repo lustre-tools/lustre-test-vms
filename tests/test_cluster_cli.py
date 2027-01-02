@@ -749,9 +749,8 @@ class TestClusterDeployArgs:
         assert rc == EXIT_OK
         ns = self._ns_call()
         assert ns.name == "co1"
-        # No --build: cmd_cluster_deploy builds the cwd, and
-        # --image-lustre can tell that none was given.
-        assert ns.lustre_source is None
+        # None, so that --image-lustre can tell that none was given.
+        assert ns.lustre_tree is None
         assert ns.image_lustre is False
         assert ns.mount is False
         assert ns.server_only is False
@@ -760,7 +759,7 @@ class TestClusterDeployArgs:
     def test_build_flag(self) -> None:
         cmd_cluster(_ns("deploy", "co1", "--build", "/path/to/lustre"))
         ns = self._ns_call()
-        assert ns.lustre_source == "/path/to/lustre"
+        assert ns.lustre_tree == "/path/to/lustre"
 
     def test_mount_flag(self) -> None:
         cmd_cluster(_ns("deploy", "co1", "--mount"))
@@ -795,7 +794,7 @@ class TestClusterDeployArgs:
             )
         )
         ns = self._ns_call()
-        assert ns.lustre_source == "/x"
+        assert ns.lustre_tree == "/x"
         assert ns.mount and ns.server_only and ns.force_compat
 
     def test_configure_reaches_the_handler(self) -> None:

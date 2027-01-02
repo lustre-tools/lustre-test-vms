@@ -16,6 +16,9 @@ removed from the staging and from the VM. `cluster deploy --userspace-only`
 does the same on every node, from the staging an earlier `cluster deploy`
 built. **The tree flag is never positional**: `--lustre-tree <path>` or
 `--build <path>`, on `deploy-lustre` and `cluster deploy` alike.
+Without it both build and deploy the current directory if it is a Lustre
+tree, and the Lustre from `ltvm target fetch` anywhere else; the output's
+`Build:` line says which.
 
 A deploy sends a VM only the files it does not have already, so after an
 edit to one module the copy takes about a second. It compares what is on
