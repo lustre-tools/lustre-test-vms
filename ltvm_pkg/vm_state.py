@@ -1205,7 +1205,8 @@ class VMInfo:
         self.lustre = settings and {"deploy": self.last_deploy, **settings}
         line = json.dumps(self.lustre) if self.lustre else ""
         fields = {**(fields or {}), **({"LUSTRE": line} if had or line else {})}
-        self._update_fields(fields, noninteractive=True)
+        if fields:
+            self._update_fields(fields, noninteractive=True)
 
     @staticmethod
     def load(name: str, *, sockets: Path | None = None) -> VMInfo:

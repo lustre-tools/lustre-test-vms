@@ -94,7 +94,7 @@ def parse(text: str) -> dict[str, str]:
 
 def write_script(os_family: str, blocks: dict[str, str]) -> str:
     """Shell that puts *blocks*, by begin marker, into cfg/local.sh, and
-    takes out those that are "".
+    takes out those that are "".  It exits if it cannot.
 
     A block is rewritten where it already sits, or appended.  Deleting
     and re-appending would be wrong: moving a block past a later one
@@ -102,6 +102,9 @@ def write_script(os_family: str, blocks: dict[str, str]) -> str:
     back on the virtio disks after a deploy had put them in RAM.
     """
     cfg = path(os_family)
+    if blocks.get(CLUSTER):
+        # Its FSTYPE would not undo a VM's own OSTFSTYPE.
+        blocks = {**blocks, BACKENDS: ""}
     steps = [_env_save(cfg)]
     if gone := [b for b, text in blocks.items() if not text]:
         drop = " ".join(f"-e '/^{b}/,/^{BLOCKS[b]}/d'" for b in gone)
@@ -119,7 +122,7 @@ def write_script(os_family: str, blocks: dict[str, str]) -> str:
             f"&& mv {cfg}.ltvmnew {cfg}; "
             f"else printf '\\n%s\\n' \"$block\" >> {cfg}; fi"
         )
-    return " && ".join(f"{{ {step}; }}" for step in steps)
+    return " && ".join(f"{{ {step}; }}" for step in steps) + " || exit 1"
 
 
 # The settings ltvm's blocks write that the environment still overrides.
@@ -146,7 +149,8 @@ def _env_save(cfg: str) -> str:
     return (
         f"if ! grep -q '^_ltvm_env_{ENV_SAVED[-1]}=' {cfg} 2>/dev/null; then "
         f"{{ printf '{ENV_SAVE_BEGIN} ---\\n{saves}\\n{ENV_SAVE_END} ---\\n'; "
-        f"sed '/^{ENV_SAVE_BEGIN}/,/^{ENV_SAVE_END}/d' {cfg} 2>/dev/null; true; }} "
+        f"[ ! -e {cfg} ] || "
+        f"sed '/^{ENV_SAVE_BEGIN}/,/^{ENV_SAVE_END}/d' {cfg}; }} "
         f"> {cfg}.ltvmnew && mv {cfg}.ltvmnew {cfg}; fi"
     )
 
@@ -169,7 +173,8 @@ def settings(text: str, single: bool) -> dict[str, Any]:
     blocks of a cfg/local.sh have.  {} for a file without the cluster's
     block, or for one VM's with it, as the cluster's record has those.
 
-    A cluster's count is that of its disks too, so it is not one of them.
+    A cluster's count is that of its disks too, so it is not one of them, and
+    a VM's record does not have `ram`.
     A value that is not plain, which only an edit leaves, is left out.
     """
     blocks = parse(text)
@@ -199,6 +204,8 @@ def settings(text: str, single: bool) -> dict[str, Any]:
         found["fstypes"] = {
             r: fs for r, fs in roles.items() if fs not in ("", fstype)
         }
+    if not single:
+        found["ram"] = bool(re.search(r"^OSTDEV\d+=/dev/ram", text, re.M))
     return found
 
 

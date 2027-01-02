@@ -162,6 +162,7 @@ CASES: dict[str, tuple[int, Setup, list[str]]] = {
         _as_it_is,
         [*TREE, "--ram-osts", "2", "--ost-count", "2"],
     ),
+    "no OSTs in memory": (REFUSED, _as_it_is, [*TREE, "--ram-osts", "-1"]),
     "no such cache": (REFUSED, _as_it_is, [*TREE, "--zfs-arc-max", "most"]),
     "no such e2fsprogs": (REFUSED, _as_it_is, [*TREE, "--e2fsprogs", "x"]),
     "no such OSTs": (REFUSED, _as_it_is, [*TREE, "--ost-count", "-1"]),

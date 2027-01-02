@@ -19,7 +19,7 @@ from ltvm_pkg import (
     vm_cluster,
 )
 from ltvm_pkg.local_sh import LNET_PROBE
-from ltvm_pkg.vm_state import VMInfo, load_nodes
+from ltvm_pkg.vm_state import ClusterInfo, VMInfo, load_nodes
 from tests.fake_guests import command
 from tests.test_cluster_deploy_steps import Host
 
@@ -34,6 +34,7 @@ STOCK = (
 ETH0 = "2: eth0    inet 10.0.0.9/24 brd 10.0.0.255 scope global\n"
 READ_LOCAL_SH = deploy.read_local_sh
 PROBE_MGS_LNET = vm_cluster.probe_mgs_lnet
+WRITE_CLUSTER_LOCAL_SH = vm_cluster._write_cluster_local_sh
 
 
 class GuestCfg:
@@ -60,6 +61,9 @@ class GuestCfg:
         # conftest stubs the one and Host the other.
         mp.setattr(lustre_deploy, "read_local_sh", READ_LOCAL_SH)
         mp.setattr(vm_cluster, "probe_mgs_lnet", PROBE_MGS_LNET)
+        mp.setattr(
+            vm_cluster, "_write_cluster_local_sh", WRITE_CLUSTER_LOCAL_SH
+        )
         # The host's free space must not decide these tests.
         mp.setattr(deploy, "OST_FILE_RESERVE_KB", 0)
         mp.setattr(deploy, "OST_FILE_MIN_KB", 1024)
@@ -131,7 +135,26 @@ class GuestCfg:
         tree = ("--lustre-tree", str(self.host.tree))
         return command("deploy-lustre", "v", *tree, *options)
 
-    def look(self) -> lustre_mount._Found:
+    def look(self, name: str = "v") -> lustre_mount._Found:
         """What `llmount` asks before it mounts."""
-        c = load_nodes("v")
+        c = load_nodes(name)
         return lustre_mount._look(c, c.local_node(), "rhel")
+
+    def cluster(self, **settings: Any) -> ClusterInfo:
+        """The record of a cluster "c" that "v" is the only node of."""
+        node = {
+            "name": "v",
+            "ip": self.vm.ip,
+            "roles": ["mgs", "mds", "oss", "client"],
+            "mdt_disks": 1,
+            "ost_disks": 2,
+        }
+        c = ClusterInfo("c", [node], **settings)
+        c.save()
+        return c
+
+    def deploy_cluster(self, *options: str) -> dict[str, Any]:
+        """`ltvm cluster deploy`, and the settings on record after it."""
+        tree = ("--lustre-tree", str(self.host.tree))
+        assert command("cluster", "deploy", "c", *tree, *options) == 0
+        return ClusterInfo.load("c").settings()

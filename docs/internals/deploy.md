@@ -237,6 +237,17 @@ makes `--ost-count` and `--fstype` sticky, and keeps a cluster member's
 block through a single-node deploy.  `cluster llmount` refuses a first
 client without the cluster block rather than format a one-node filesystem.
 
+A deploy that fails once the copy has begun puts the file's former blocks
+back into the stock one (`_blocks_kept`), or the next deploy would take the
+stock values for an edit.  One that is killed, or loses the guest, cannot.
+A file that cannot be read or written stops a deploy and a mount: only a
+missing one is empty.
+
+A cluster's block replaces a VM's backends block, whose OSTFSTYPE the
+cluster's FSTYPE would not undo.  `deploy-lustre` on a cluster's node
+refuses `--ip-family` and the backends per target kind, as all nodes share
+them.
+
 The settings in `vm_state.SETTINGS` (address family, OST count, backends
 and the like) are also on record: in the .cluster file, and for a VM in
 the `LUSTRE={json}` line of its .info, which the deploy saves with
@@ -249,7 +260,9 @@ ltvm that does not know the line changes LAST_DEPLOY alone.
 | The VM's last deploy was an older ltvm's | Nothing.  Reading the guest does not save a line; the next deploy does |
 | An older ltvm did `vm set` or `vm reimage`, which drop the line | The same |
 | A memory snapshot is restored | The line saved with it; one from before the line has none |
-| A root disk snapshot is restored | Nothing: it may be from before the last deploy |
+| A root disk snapshot is restored, or a VM on another host is reimaged | Nothing: it may be from before the last deploy |
+| An older ltvm deployed to a cluster whose OSTs were in RAM | Still RAM, as it does not know `ram`.  So the next mount or deploy looks at the OSTDEVn lines |
+| An older ltvm's memory snapshot of a cluster is restored | The snapshot's, with the default for a setting it lacks |
 | A VM is forked from a template | Nothing: an older ltvm that prunes reads every template, and could not read one with the field |
 | Somebody edited ltvm's block | What the guest's file says, from the next mount or deploy on |
 
@@ -258,7 +271,8 @@ so its value is used, one line on stderr says which values differ, and the
 record gets them.  An option on the command line wins over both.  A value
 that is not a plain word stays in the file, and the record does not have
 it.  `cluster deploy` of a cluster with a record does not read the nodes'
-files, so an edit that no mount has seen is overwritten.
+files unless its OSTs are in RAM, so an edit that no mount has seen is
+overwritten.
 
 `tests/test_lustre_record.py` has each of these cases, and
 `tests/guest_cfg.py` runs the shell that a deploy or a mount sends against

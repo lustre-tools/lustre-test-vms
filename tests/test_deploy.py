@@ -105,7 +105,8 @@ class TestDeployToVm:
         # The unload, then the read of cfg/local.sh for what it keeps.
         assert ssh_cmds[0].endswith(deploy._UNLOAD_SCRIPT)
         assert ssh_cmds[1:] == [
-            "cat /usr/lib64/lustre/tests/cfg/local.sh 2>/dev/null; true"
+            "[ ! -e /usr/lib64/lustre/tests/cfg/local.sh ] || "
+            "cat /usr/lib64/lustre/tests/cfg/local.sh"
         ]
 
     def test_depmod_timeout_is_an_error_not_a_traceback(
@@ -259,7 +260,7 @@ class TestDeployToVm:
         # post-deploy should be ldconfig only (no depmod); the first
         # reads cfg/local.sh, whose blocks the stream replaces
         assert ssh_cmds[1:] == ["ldconfig", deploy.AUSTER_WRAPPER_SCRIPT]
-        assert ssh_cmds[0].startswith("cat ")
+        assert "cat /usr/lib64/lustre/tests/cfg/local.sh" in ssh_cmds[0]
 
     def test_full_deploy_runs_depmod(self, staging: Path) -> None:
         """Normal (kernel-module) deploy runs depmod -a && ldconfig."""

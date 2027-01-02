@@ -1544,6 +1544,21 @@ class TestCmdClusterDeployOstCount:
             self._deploy(cluster, tmp_path, ram_osts=2)
         assert "no failover" in capsys.readouterr().err
 
+    @pytest.mark.parametrize("option", ["ram_osts", "ost_count"])
+    def test_osts_need_an_oss_node(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str], option: str
+    ) -> None:
+        """Which is said before anything is built or sent."""
+        cluster = self._cluster()
+        cluster.nodes[1] = {"name": "co3-c1", "roles": ["client"]}
+        with fake_deploy.faked(cluster, fake_deploy.node()) as fakes:
+            with pytest.raises(SystemExit):
+                fake_deploy.deploy("co3", tmp_path, **{option: 2})
+        flag = f"--{option.replace('_', '-')}"
+        assert f"no OSS node for {flag}" in capsys.readouterr().err
+        assert not fakes.builds
+        fakes.sent.assert_not_called()
+
 
 class TestCmdClusterDeployMdtPlacement:
     """--mdt-placement reaches the cluster block and outlives the deploy."""

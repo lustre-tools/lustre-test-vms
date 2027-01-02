@@ -572,30 +572,48 @@ def _deploy_to_vm(
             unload_lustre(vm)
 
     had = read_local_sh(vm.ssh_host, os_family)
+    with _blocks_kept(vm, os_family, had):
+        stagings = [staging]
+        if zfs_staging is not None and not userspace_only:
+            if not zfs_staging.is_dir():
+                raise RuntimeError(
+                    f"ZFS staging directory not found: {zfs_staging}"
+                )
+            stagings.insert(0, zfs_staging)
+        if session is not None:
+            finish = _copy_changed(session, vm, stagings, userspace_only)
+        else:
+            _copy_all(vm, stagings, userspace_only)
 
-    stagings = [staging]
-    if zfs_staging is not None and not userspace_only:
-        if not zfs_staging.is_dir():
-            raise RuntimeError(
-                f"ZFS staging directory not found: {zfs_staging}"
-            )
-        stagings.insert(0, zfs_staging)
-    if session is not None:
-        finish = _copy_changed(session, vm, stagings, userspace_only)
-    else:
-        _copy_all(vm, stagings, userspace_only)
+        if zfs_staging is not None and not userspace_only:
+            retire_stale_zfs(vm)
 
-    if zfs_staging is not None and not userspace_only:
-        retire_stale_zfs(vm)
+        if (zfs_staging is not None and not userspace_only) or need_zfs:
+            configure_zfs_mmp(vm)
+            configure_zfs_arc(vm, zfs_arc_max)
 
-    if (zfs_staging is not None and not userspace_only) or need_zfs:
-        configure_zfs_mmp(vm)
-        configure_zfs_arc(vm, zfs_arc_max)
+        now = _configure(vm, os_family, had, prune=not userspace_only, **own)
+        if session is not None:
+            session.ask({"op": "done", "installs": finish})
+        return now
 
-    now = _configure(vm, os_family, had, prune=not userspace_only, **own)
-    if session is not None:
-        session.ask({"op": "done", "installs": finish})
-    return now
+
+@contextlib.contextmanager
+def _blocks_kept(vm: VMInfo, os_family: str, had: str) -> Iterator[None]:
+    """Goes around what puts the staging's stock cfg/local.sh in place of
+    the guest's, *had*, and then ltvm's blocks into it.  If that fails, the
+    ones in *had* are put back: the next deploy goes by the file, and would
+    take the stock one for what somebody made of it."""
+    try:
+        yield
+    except BaseException:
+        if kept := local_sh.parse(had):
+            blocks = {b: kept.get(b, "") for b in local_sh.BLOCKS}
+            with contextlib.suppress(
+                RuntimeError, OSError, subprocess.SubprocessError
+            ):
+                write_local_sh(vm.ssh_host, os_family, blocks)
+        raise
 
 
 def _keeps_debug_info() -> bool:
@@ -1309,8 +1327,7 @@ def retire_stale_zfs(vm: VMInfo) -> None:
 def read_local_sh(ip: str, os_family: str = "rhel") -> str:
     """The guest's cfg/local.sh, "" if it has none."""
     cfg = local_sh.path(os_family)
-    r = run_ssh(ip, f"cat {cfg} 2>/dev/null; true", timeout=step_timeout())
-    # The command itself always succeeds.
+    r = run_ssh(ip, f"[ ! -e {cfg} ] || cat {cfg}", timeout=step_timeout())
     if r.returncode != 0:
         raise RuntimeError(
             f"cannot read {cfg} over ssh (rc={r.returncode}): "
@@ -1343,9 +1360,10 @@ def write_local_sh(
     if r.returncode == 125:  # *before* refused, as for a suite that runs
         raise RuntimeError(r.stderr.strip())
     if r.returncode != 0:
-        raise RuntimeError(
-            f"cannot write {local_sh.path(os_family)}: {r.stderr.strip()}"
-        )
+        why = r.stderr.strip()
+        if "No such file" in why:
+            why += "; is Lustre installed there?"
+        raise RuntimeError(f"cannot write {local_sh.path(os_family)}: {why}")
     return str(r.stdout)
 
 
@@ -1518,8 +1536,10 @@ def _configure(
     if lnet and uses_own_lnet(vm) and not blocks[local_sh.CLUSTER]:
         r = run_ssh(vm.ssh_host, local_sh.LNET_PROBE, timeout=step_timeout())
         said = r.stdout if r.returncode == 0 else f"ssh: {r.stderr.strip()}"
+        # The stock file, left as it is, would put it back on IPv4.
+        required = lnet_required or ip_family == "ipv6"
         blocks[local_sh.LNET] = _lnet_block(
-            said, ip_family or "", os_family, lnet_required
+            said, ip_family or "", os_family, required
         )
     if any(blocks.values()):
         # In the file's order, as the last one wins.

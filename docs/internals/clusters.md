@@ -112,7 +112,8 @@ image file with `debugfs rdump` into `<state>/image-scripts/<hash>/`
 targets (`--fstype ldiskfs --ost-fstype zfs`; `_backends`). They become the
 framework's MDSFSTYPE, OSTFSTYPE and MGSFSTYPE in cfg/local.sh, are
 kept in the record (`fstypes`) and by later deploys, and go when
-one gives `--fstype` or `--zfs`.  ZFS is shipped when any target is on
+one gives `--fstype` or `--zfs`.  `deploy-lustre` on a cluster's node
+refuses the three.  ZFS is shipped when any target is on
 it.  FSTYPE in a job's environment still wins, for all of them.  `wbcfs`
 is Lustre's experimental in-memory OSD: it uses no disk, a target is
 empty again after a restart, and MDT0 has to hold the MGT where they

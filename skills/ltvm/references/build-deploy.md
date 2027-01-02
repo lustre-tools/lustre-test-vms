@@ -94,7 +94,8 @@ limit. A cluster's are dealt out over its OSS nodes. It holds until the next
 deploy, which goes back to the disks. Not with failover partners.
 
 `--mdt-fstype`, `--ost-fstype` and `--mgt-fstype` put those targets on
-another backend than `--fstype`, on a VM or a cluster.
+another backend than `--fstype`, on a VM or a cluster. For a cluster's node
+give them, and `--ip-family`, to `ltvm cluster deploy`.
 
 ## ZFS
 

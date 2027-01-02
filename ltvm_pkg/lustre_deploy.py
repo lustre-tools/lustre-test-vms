@@ -23,7 +23,7 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -74,6 +74,7 @@ def run(name: str, kind: str, args: argparse.Namespace) -> int:
     if a.image_lustre:
         _refuse_with_image(a)
     c = load_nodes(name, kind)
+    _refuse_on_a_node(c, a)
     warp = lustre_mount.before_deploy(c, a)
     tree = _Tree(None, False) if a.image_lustre else _tree(a, c)
     nodes = c.get_nodes()
@@ -94,6 +95,7 @@ def run(name: str, kind: str, args: argparse.Namespace) -> int:
     }
     families = {name: g.os_family for name, g in guests.items()}
     os_family = vm_cluster._cluster_os_family(families)
+    recorded = replace(c)
     learn(c, os_family, a)
     # Before the build too: an MGS that cannot name its NID.  A VM's stock
     # cfg/local.sh can, but for IPv6, and deploy_to_vm() asks it again.
@@ -160,6 +162,7 @@ def run(name: str, kind: str, args: argparse.Namespace) -> int:
                 ram_osts=a.ram_osts or 0,
                 ram_ost_size_gb=a.ram_ost_size,
                 ram_mdt=bool(a.ram_mdt),
+                was=recorded,
             )
         _say_done(c, a, versions)
         close_sessions()
@@ -186,10 +189,11 @@ def learn(c: ClusterInfo, os_family: str, a: argparse.Namespace) -> None:
     *a* changes.
 
     A cluster's record has them, unless its last deploy was by an ltvm that
-    did not record the backend.  A VM's file is always looked at, as what
-    somebody put there stays over a deploy.
+    did not record the backend.  One that does not know `ram` leaves it
+    there when it puts the OSTs in files again.  A VM's file is always
+    looked at, as what somebody put there stays over a deploy.
     """
-    if c.fstype and not c.single:
+    if c.fstype and not (c.single or c.ram):
         return
     given = {
         "ost_count": a.ost_count is not None or a.ram_osts,
@@ -197,12 +201,27 @@ def learn(c: ClusterInfo, os_family: str, a: argparse.Namespace) -> None:
         "fstypes": a.fstype,
         "ip_family": a.ip_family,
     }
-    with contextlib.suppress(
-        VMNotFound, OSError, RuntimeError, subprocess.SubprocessError
-    ):
-        host = VMInfo.load(c.local_node().name).ssh_host
-        text = read_local_sh(host, os_family)
-        local_sh.take_over(c, text, [k for k, v in given.items() if v])
+    node = c.local_node().name
+    try:
+        text = read_local_sh(VMInfo.load(node).ssh_host, os_family)
+    except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+        lustre_mount.require_up(c, [node])
+        die(f"{node}: cannot tell what its last deploy set: {e}")
+    local_sh.take_over(c, text, [k for k, v in given.items() if v])
+
+
+def _refuse_on_a_node(c: ClusterInfo, a: argparse.Namespace) -> None:
+    """Refuse the settings that a cluster's nodes share for one of them
+    alone: the cluster's block in its cfg/local.sh has them."""
+    for name in ("ip_family", "mdt_fstype", "ost_fstype", "mgt_fstype"):
+        value = getattr(a, name)
+        if value and (cluster := lustre_mount.whole(c)) is not c:
+            option = f"--{name.replace('_', '-')}"
+            die(
+                f"{c.name} is a node of cluster {cluster.name}, and {option} "
+                f"is for all of its nodes: give it with {cluster.name}, as in "
+                f"`ltvm cluster deploy {cluster.name} {option} {value}`"
+            )
 
 
 def _refuse_with_image(a: argparse.Namespace) -> None:
@@ -355,6 +374,11 @@ def _options(
             die("--ost-count must be 0 or more")
         if a.ram_osts:
             die("--ost-count and --ram-osts both set the OSTs; pass one")
+    if a.ram_osts and a.ram_osts < 0:
+        die("--ram-osts must be 0 or more")
+    if (a.ost_count or a.ram_osts) and not c.oss_nodes():
+        option = "--ram-osts" if a.ram_osts else "--ost-count"
+        die(f"cluster {c.name!r} has no OSS node for {option}")
     if a.ram_osts and c.failover_partners():
         die("--ram-osts keeps an OST in its node's memory: no failover")
     return _Options(

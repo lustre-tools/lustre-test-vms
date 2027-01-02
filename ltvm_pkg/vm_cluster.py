@@ -1788,16 +1788,18 @@ def _configure_cluster(
     ram_osts: int = 0,
     ram_ost_size_gb: int = 32,
     ram_mdt: bool = False,
+    was: ClusterInfo | None = None,
 ) -> None:
     """The half of a deploy that makes the nodes one cluster, whatever
     Lustre they hold: OSTs in files or RAM, /etc/hosts, pdsh, the guest
     helpers, the Lustre directory links and every node's cluster block,
     then the record.  *ost_count* and *mdt_placement* are None to keep
-    those of the last deploy; targets in RAM are for this one only."""
+    those of the last deploy; targets in RAM are for this one only.  *was*
+    is the cluster as its record has it, if *cluster* is not."""
     # After each node's own disk block, so the cluster topology wins.
     from . import nvme_pi
 
-    was = replace(cluster)
+    was = was or replace(cluster)
     cluster.ip_family = ip_family
     cluster.fstype, cluster.fstypes = fstype, fstypes or {}
     if mdt_placement is not None:

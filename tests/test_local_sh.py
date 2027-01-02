@@ -3,6 +3,7 @@ what a deploy and a mount leave of the file."""
 
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -141,6 +142,41 @@ def test_a_write_in_the_guest_that_fails_is_seen(box: GuestCfg) -> None:
     for blocks in ({DISKS: "x"}, {DISKS: ""}, {DISKS: "x", LNET: ""}):
         with pytest.raises(RuntimeError, match="cannot write .*local.sh"):
             deploy.write_local_sh("10.0.0.1", "rhel", blocks)
+
+
+def test_a_mount_stops_if_it_cannot_write_the_disks(box: GuestCfg) -> None:
+    """It would set up the targets of the stock file."""
+    box.cfg.write_text(STOCK)
+    later = deploy.layout_script(box.vm, "rhel")
+    (box.cfg.parent / "local.sh.ltvmnew").mkdir()
+    with pytest.raises(RuntimeError, match="cannot write .*local.sh"):
+        deploy.configure_vm(box.vm, "rhel")
+    with pytest.raises(RuntimeError, match="cannot write .*local.sh"):
+        box.look()
+    # As a suite run under timewarp has it.
+    r = box._run(f"( set -e\n{later}\necho went on )")
+    assert r.returncode and not r.stdout
+
+
+def test_without_lustre_there_is_no_file(box: GuestCfg) -> None:
+    box.cfg.parent.rename(box.root / "gone")
+    with pytest.raises(RuntimeError, match="is Lustre installed there?"):
+        box.look()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read anything")
+def test_a_file_that_cannot_be_read_is_not_an_empty_one(box: GuestCfg) -> None:
+    text = STOCK + local_sh.fstype_block("zfs")
+    box.cfg.write_text(text)
+    box.cfg.chmod(0)
+    with pytest.raises(RuntimeError, match="cannot read .*local.sh"):
+        deploy.read_local_sh("10.0.0.1")
+    with pytest.raises(RuntimeError, match="cannot write .*local.sh"):
+        deploy.write_local_sh("10.0.0.1", "rhel", {DISKS: "x"})
+    box.cfg.chmod(0o600)
+    assert box.cfg.read_text() == text
+    box.cfg.unlink()
+    assert deploy.read_local_sh("10.0.0.1") == ""
 
 
 def test_an_older_environment_block_is_replaced(box: GuestCfg) -> None:
@@ -521,6 +557,35 @@ def test_ipv6_nids(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert box.source(*names) == "fd00::9@tcp true"
     box.deploy("--ip-family", "ipv4")
     assert box.source(*names) == "10.1.0.9@tcp false"
+
+
+def test_ipv6_is_not_given_up(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A guest that does not say its addresses once Lustre is there fails
+    the deploy, as the stock file is for IPv4."""
+    box = GuestCfg(tmp_path, monkeypatch, nics=[NicSpec("tcp")])
+    box.net = (
+        "tcp0(eth1)\n--\n3: eth1    inet 10.1.0.9/24 scope global eth1\n"
+        "3: eth1    inet6 fd00::9/64 scope global\n"
+    )
+
+    def lost(ip: str, script: str, **kw: Any) -> Any:
+        if script == local_sh.LNET_PROBE:
+            return subprocess.CompletedProcess([], 255, "", "lost")
+        return box.run_ssh(ip, script, **kw)
+
+    with patch.object(deploy, "run_ssh", lost):
+        assert box.ltvm_deploy("--ip-family", "ipv6") != 0
+        assert "lost" in capsys.readouterr().err
+        # On IPv4 the stock lines may do.
+        assert box.deploy()["ip_family"] == "ipv4"
+    assert box.deploy("--ip-family", "ipv6")["ip_family"] == "ipv6"
+    with patch.object(deploy, "run_ssh", lost):
+        assert box.ltvm_deploy() != 0
+    assert box.deploy()["ip_family"] == "ipv6"
 
 
 def test_ipv6_needs_a_nic_that_has_it(

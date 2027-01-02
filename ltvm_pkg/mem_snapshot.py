@@ -1242,9 +1242,9 @@ def _record_deploy(
                 file=sys.stderr,
             )
     if cluster is not None and "cluster" in manifest:
-        for key in SETTINGS:
-            if key in manifest["cluster"]:
-                setattr(cluster, key, manifest["cluster"][key])
+        # A setting that the ltvm of the snapshot did not know is at its
+        # default.
+        cluster.set(manifest["cluster"])
         try:
             cluster.save()
         except OSError as e:

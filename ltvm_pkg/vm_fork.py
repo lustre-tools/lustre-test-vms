@@ -693,6 +693,9 @@ class Template:
     def load(cls, path: Path) -> Template:
         saved = json.loads((path / MANIFEST).read_text())
         cluster = ClusterInfo(**saved["cluster"]) if saved["cluster"] else None
+        if cluster:
+            # Apart, as an older ltvm's ClusterInfo does not take it.
+            cluster.ram = saved.get("cluster_ram", False)
         budgets = saved["budgets"]
         with contextlib.suppress(OSError, TypeError, ValueError):
             measured = json.loads((path / _BUDGETS).read_text())
@@ -1099,7 +1102,10 @@ def freeze(
                 for vm in vms
             ],
             "budgets": budgets,
-            "cluster": cluster.record() if cluster else None,
+            "cluster": {k: v for k, v in cluster.record().items() if k != "ram"}
+            if cluster
+            else None,
+            "cluster_ram": bool(cluster and cluster.ram),
             "mount_base": mount_base,
             "seconds": elapsed,
             "files": sorted(

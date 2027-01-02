@@ -3385,8 +3385,15 @@ def _change_root_disk(
                 raise RuntimeError(f"{verb} failed: {why}")
             if flag == "-a":
                 # Its cfg/local.sh is the snapshot's again.
-                with suppress(PermissionError):
+                try:
                     vm.update_lustre({})
+                except OSError as e:
+                    print(
+                        f"warning: {name}: its root disk is the snapshot's, "
+                        f"but its record still has the settings of the last "
+                        f"deploy (OST count, backends): {e}",
+                        file=sys.stderr,
+                    )
     print(done)
 
 
