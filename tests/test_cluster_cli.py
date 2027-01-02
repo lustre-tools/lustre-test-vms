@@ -1506,6 +1506,24 @@ class TestCmdClusterDeployOstCount:
         with pytest.raises(SystemExit):
             self._deploy(self._cluster(), tmp_path, ost_count=-1)
 
+    def test_osts_in_ram_are_for_one_deploy(self, tmp_path: Path) -> None:
+        cluster = self._cluster()
+        ram = {"ram_osts": 6, "ram_ost_size": 1, "ram_mdt": True}
+        with patch.object(vm_cluster, "plan_ram") as plan_ram:
+            plan, gen = self._deploy(cluster, tmp_path, **ram)
+        plan.assert_not_called()
+        assert plan_ram.call_args.args[2:] == (6, 1, 1)
+        assert gen.call_args.kwargs["plan"] is plan_ram.return_value
+        assert cluster.settings() == {
+            "ip_family": "ipv4",
+            "ost_count": 6,
+            "fstype": "ldiskfs",
+            "ram": True,
+        }
+        _, gen = self._deploy(cluster, tmp_path)
+        assert gen.call_args.kwargs["ost_count"] == 0
+        assert cluster.settings() == {"ip_family": "ipv4", "fstype": "ldiskfs"}
+
     def test_osts_that_do_not_fit_end_it(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
     ) -> None:
@@ -1515,6 +1533,16 @@ class TestCmdClusterDeployOstCount:
                 fake_deploy.deploy("co3", tmp_path, ost_count=6)
         fakes.local_sh.assert_not_called()
         assert "error: no room on co3-oss" in capsys.readouterr().err
+
+    def test_osts_in_ram_have_no_failover(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        cluster = self._cluster()
+        partner = {"name": "co3-b", "roles": [], "failover_for": "co3-oss"}
+        cluster.nodes.append(partner)
+        with pytest.raises(SystemExit):
+            self._deploy(cluster, tmp_path, ram_osts=2)
+        assert "no failover" in capsys.readouterr().err
 
 
 class TestCmdClusterDeployMdtPlacement:

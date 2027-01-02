@@ -549,3 +549,47 @@ def test_a_node_that_runs_the_tests_has_no_power_control() -> None:
     assert f'POWER_DOWN="{local_sh.POWER_HELPER} off"\n' in two
     assert f'POWER_UP="{local_sh.POWER_HELPER} on"\n' in two
     assert 'PDSH="pdsh -S -Rssh -w"\n' in two
+
+
+def test_a_clusters_targets_in_ram() -> None:
+    """Every OSS numbers the devices alike, and the MDTs are after the
+    OSTs, so that no node has one for two targets."""
+    c = ClusterInfo(
+        "c",
+        [
+            {"name": "c-m", "roles": ["mgs", "mds"], "mdt_disks": 2},
+            {"name": "c-o1", "roles": ["oss"], "ost_disks": 2},
+            {"name": "c-o2", "roles": ["oss"], "ost_disks": 1},
+        ],
+    )
+    hosts = {n.name: n.name for n in c.get_nodes()}
+    asked = []
+
+    def ssh(ip: str, script: str, **kw: Any) -> Any:
+        asked.append((ip, "want_nr=5" in script))
+        return subprocess.CompletedProcess([], 0, "", "")
+
+    with patch.object(deploy, "run_ssh", ssh):
+        plan = deploy.plan_ram(c, hosts, 3, 1, 2)
+    assert asked == [("c-m", True), ("c-o1", True), ("c-o2", True)]
+    sizes = {name: 4 << 30 for name in hosts}
+    text = local_sh.generate_local_sh(
+        c, ost_count=3, plan=plan, disk_sizes=sizes
+    )
+    lines = [ln for ln in text.splitlines() if "DEV" in ln or "_HOST" in ln]
+    assert lines == [
+        "mgs_HOST=c-m",
+        "mds_HOST=c-m",
+        "MDSDEV1=/dev/ram3",
+        "mds1_HOST=c-m",
+        "MDSDEV2=/dev/ram4",
+        "mds2_HOST=c-m",
+        "ost_HOST=c-o1",
+        "OSTDEV1=/dev/ram0",
+        "ost1_HOST=c-o1",
+        "OSTDEV2=/dev/ram1",
+        "ost2_HOST=c-o2",
+        "OSTDEV3=/dev/ram2",
+        "ost3_HOST=c-o1",
+    ]
+    assert "OSTSIZE=1048576\n" in text and "MDSSIZE=1048576\n" in text

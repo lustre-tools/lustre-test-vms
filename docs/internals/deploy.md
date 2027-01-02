@@ -268,6 +268,12 @@ A VM with an LNet of its own (`--shmrdma`, `--nic`) gets its NETTYPE and
 MGSNID in a block too (`lnet_block`).  A net that the environment names,
 such as `suite run --env NETTYPE=tcp`, wins over the block.
 
+`--ram-osts` and `--ram-mdt` put the targets on brd devices, until
+the next deploy, which goes back to the disks.  On a cluster the OSTs
+are dealt out over the OSS nodes, and every node that has one numbers the
+devices alike, so `OSTDEVn` is the same everywhere.  The MDTs come after
+the OSTs.  A failover partner could not reach them, so that is refused.
+
 ## The copy: only what the VM lacks
 
 A deploy opens one ssh connection to each VM

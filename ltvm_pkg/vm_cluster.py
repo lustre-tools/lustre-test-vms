@@ -31,6 +31,7 @@ from . import (
 )
 from .deploy import (
     plan_ost_files,
+    plan_ram,
     step_timeout,
     write_local_sh,
 )
@@ -1784,12 +1785,15 @@ def _configure_cluster(
     mdt_placement: str | None,
     prune: bool,
     fstypes: dict[str, str] | None = None,
+    ram_osts: int = 0,
+    ram_ost_size_gb: int = 32,
+    ram_mdt: bool = False,
 ) -> None:
     """The half of a deploy that makes the nodes one cluster, whatever
-    Lustre they hold: file-backed OSTs, /etc/hosts, pdsh, the guest
+    Lustre they hold: OSTs in files or RAM, /etc/hosts, pdsh, the guest
     helpers, the Lustre directory links and every node's cluster block,
     then the record.  *ost_count* and *mdt_placement* are None to keep
-    those of the last deploy."""
+    those of the last deploy; targets in RAM are for this one only."""
     # After each node's own disk block, so the cluster topology wins.
     from . import nvme_pi
 
@@ -1800,10 +1804,13 @@ def _configure_cluster(
         cluster.mdt_placement = (
             "" if mdt_placement == MDT_PLACEMENTS[0] else mdt_placement
         )
+    if ost_count is None and cluster.ram:
+        ost_count = 0
     # Also when going back to 0, to remove the files.
     plan_files = bool(cluster.ost_count) or ost_count is not None
-    if ost_count is not None:
-        cluster.ost_count = ost_count
+    cluster.ram = bool(ram_osts)
+    if ram_osts or ost_count is not None:
+        cluster.ost_count = ram_osts or ost_count or 0
     disk_sizes = {}
     ost_pi = {}
     for node in nodes:
@@ -1828,14 +1835,14 @@ def _configure_cluster(
         die(f"cluster node missing: {e}")
     ssh_hosts = {name: _node_ssh(name, ip) for name, ip in node_ips.items()}
     plan = None
+    mdts = len(cluster.mdt_hosts()) if ram_mdt else 0
+    count = cluster.ost_count
     try:
-        if plan_files:
+        if ram_osts:
+            plan = plan_ram(cluster, ssh_hosts, count, ram_ost_size_gb, mdts)
+        elif plan_files:
             plan = plan_ost_files(
-                cluster,
-                cluster.ost_count,
-                ssh_hosts,
-                disk_sizes,
-                prune=prune,
+                cluster, count, ssh_hosts, disk_sizes, prune=prune
             )
     except (RuntimeError, subprocess.TimeoutExpired) as e:
         die(str(e))

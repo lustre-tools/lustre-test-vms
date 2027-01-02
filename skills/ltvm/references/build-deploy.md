@@ -88,6 +88,11 @@ too; `--fstype zfs` with `--userspace-only` pins ZFS on a VM that has it.
 `ltvm suite queue` gives sanity-ec its 8 OSTs by itself: its jobs run
 on a copy of their shape with 8 OST disks (`single-osts8`).
 
+`--ram-osts N` puts N OSTs in the guests' memory instead (`--ram-ost-size GB`
+each), and `--ram-mdt` the MDTs too, for a benchmark that the disks would
+limit. A cluster's are dealt out over its OSS nodes. It holds until the next
+deploy, which goes back to the disks. Not with failover partners.
+
 `--mdt-fstype`, `--ost-fstype` and `--mgt-fstype` put those targets on
 another backend than `--fstype`, on a VM or a cluster.
 

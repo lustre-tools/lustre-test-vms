@@ -289,7 +289,7 @@ def describe(
             backend=cluster.fstype or "ldiskfs",
             backends=cluster.fstypes,
             ip_family=cluster.ip_family or "ipv4",
-            ost_count=cluster.ost_count,
+            ost_count=0 if cluster.ram else cluster.ost_count,
             mdt_placement=cluster.mdt_placement or "round-robin",
         )
     doc = dict(

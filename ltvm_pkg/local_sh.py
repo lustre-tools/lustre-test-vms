@@ -397,20 +397,28 @@ def _count(kind: str, n: int, size_kb: int) -> list[str]:
     return [_env_count(f"{kind}COUNT", n), *size]
 
 
-def _mdts(c: ClusterInfo, disk_sizes: dict[str, int]) -> list[str]:
+def _mdts(
+    c: ClusterInfo, disk_sizes: dict[str, int], plan: OstPlan | None = None
+) -> list[str]:
+    """The MDTs, on their disks unless *plan* has them in RAM."""
+    ram = plan if plan and plan.ram_mdts else None
     mds = c.mds_nodes()
     layout = mdt_layout(mds, c.mdt_placement)
     if not layout:
         return []
+    size_kb = ram.size_kb if ram else min_disk_kb(mds, disk_sizes)
     lines = [
         *_hosts(c, "mds", mds[0])[:1],
-        *_count("MDS", len(layout), min_disk_kb(mds, disk_sizes)),
+        *_count("MDS", len(layout), size_kb),
     ]
     for n, (node, disk) in enumerate(layout, 1):
         # MDS disks always start at /dev/vdb on the MDS node: a combined
         # MGS uses the first MDT, and an MGT of its own is after the MDTs
         # or on another node.
-        lines.append(f"MDSDEV{n}=/dev/vd{chr(ord('b') + disk)}")
+        where = f"/dev/vd{chr(ord('b') + disk)}"
+        if ram:
+            where = ram_device(len(ram.hosts) + n)
+        lines.append(f"MDSDEV{n}={where}")
         # Per target even with one MDS node: all_mdts_nodes() reads these
         # directly, before facet_host() fills them.
         lines += _hosts(c, f"mds{n}", node)
@@ -572,7 +580,7 @@ def generate_local_sh(
     them it falls back to the framework's few-hundred-MB defaults.
 
     ``ost_count`` (--ost-count) replaces the count of OSS disks, and
-    ``plan`` places the OSTs that are not on those.
+    ``plan`` places the targets that are not on those.
 
     ``shared_nfs`` means every client has mounted the cluster share.
     """
@@ -602,7 +610,7 @@ def generate_local_sh(
         letter = chr(ord("b") + (mgs.mdt_disks if mgs.is_mds else 0))
         lines.append(f"MGSDEV=/dev/vd{letter}")
     sizes = disk_sizes or {}
-    lines += ["", *_mdts(cluster, sizes)]
+    lines += ["", *_mdts(cluster, sizes, plan)]
     lines += ["", *_osts(cluster, sizes, ost_pi or {}, ost_count, plan), ""]
 
     clients = [n.name for n in cluster.client_nodes()]

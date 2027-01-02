@@ -1515,6 +1515,7 @@ SETTINGS = (
     "fstype",
     "fstypes",
     "mdt_placement",
+    "ram",
 )
 
 
@@ -1526,6 +1527,7 @@ def _settings(data: dict[str, Any]) -> dict[str, Any]:
         "fstype": str(data.get("fstype") or ""),
         "fstypes": dict(data.get("fstypes") or {}),
         "mdt_placement": str(data.get("mdt_placement") or ""),
+        "ram": bool(data.get("ram")),
     }
 
 
@@ -1564,6 +1566,8 @@ class ClusterInfo:
     # for round-robin (Autotest's), "consecutive" for each host's MDTs
     # in a run.
     mdt_placement: str = ""
+    # The ost_count is that of --ram-osts, which the next deploy undoes.
+    ram: bool = False
 
     # Whether this is load_nodes()'s record of one VM, and how a command
     # on it starts, for messages.  Not fields: the file has neither.

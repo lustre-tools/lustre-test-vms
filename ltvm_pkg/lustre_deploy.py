@@ -157,6 +157,9 @@ def run(name: str, kind: str, args: argparse.Namespace) -> int:
                 ost_count=a.ost_count,
                 mdt_placement=a.mdt_placement,
                 prune=not a.userspace_only,
+                ram_osts=a.ram_osts or 0,
+                ram_ost_size_gb=a.ram_ost_size,
+                ram_mdt=bool(a.ram_mdt),
             )
         _say_done(c, a, versions)
         close_sessions()
@@ -352,6 +355,8 @@ def _options(
             die("--ost-count must be 0 or more")
         if a.ram_osts:
             die("--ost-count and --ram-osts both set the OSTs; pass one")
+    if a.ram_osts and c.failover_partners():
+        die("--ram-osts keeps an OST in its node's memory: no failover")
     return _Options(
         fstype=fstype,
         fstypes=fstypes,

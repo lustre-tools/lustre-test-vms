@@ -328,7 +328,6 @@ MAY_NAME = {
     ("wait_census.py", CFG): "sourced, to find a run's nodes",
     ("run_record.py", CFG): "sourced, to record a run's settings",
     ("nvme_pi.py", CFG): "an error message",
-    ("deploy_options.py", CFG): "the reasons in its whiteouts",
     ("lustre_deploy.py", "llmount.sh"): "a message: targets not formatted",
     ("lustre_deploy.py", "mkfs.lustre"): "the same message",
     ("quick_mount.py", CFG): "an error message",

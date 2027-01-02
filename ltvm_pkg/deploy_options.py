@@ -151,6 +151,7 @@ DEPLOY_OPTIONS: tuple[Option, ...] = (
         "for benchmarks that want the OST's backing store out of the "
         "measurement.  Overrides the OSTDEV mapping from --ost-disks, "
         "until the next deploy.",
+        node_note="  They are spread over the OSS nodes.",
     ),
     Option(
         ("--ram-ost-size",),
@@ -167,6 +168,8 @@ DEPLOY_OPTIONS: tuple[Option, ...] = (
         spelling="switch",
         help="With --ram-osts, put the MDT on a ram device too (default: "
         "leave it alone)",
+        node_help="With --ram-osts, put every MDT on a ram device too "
+        "(default: leave them alone)",
     ),
     Option(
         ("--zfs",),
@@ -245,10 +248,6 @@ DEPLOY_OPTIONS: tuple[Option, ...] = (
 
 # A deploy to one of them takes every option above, or this is why not.
 CLUSTER_WHITEOUTS = {
-    "ram_osts": "generate_local_sh(), which writes a cluster's cfg/local.sh, "
-    "knows only disks and files",
-    "ram_ost_size": "it goes with --ram-osts",
-    "ram_mdt": "it goes with --ram-osts",
     "timewarp": timewarp_nodes.WHY,
     "timewarp_budget": "it goes with --timewarp",
 }
