@@ -1517,6 +1517,7 @@ def test_teardown(
     child.wait.assert_called()
 
 
+@guest_side
 def test_beside_a_running_command_the_disks_are_waited_for(
     machine: Mock, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
