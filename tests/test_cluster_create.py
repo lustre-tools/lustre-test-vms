@@ -8,10 +8,12 @@ from __future__ import annotations
 import argparse
 import contextlib
 import errno
+import fcntl
 import os
 import signal
 import sys
-from collections.abc import Callable
+import threading
+from collections.abc import Callable, Iterator
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -22,15 +24,20 @@ import pytest
 
 from ltvm_pkg import (
     admission,
+    guest_reclaim,
     host_dump,
     host_memory,
     host_nics,
     interrupts,
+    launch_hold,
+    qemu_run,
     remote_host,
     rootless,
+    saved_boot,
     suite_fork,
     vm_cluster,
     vm_create,
+    vm_fork,
     vm_state,
 )
 from ltvm_pkg.cli.util import split_json_error
@@ -281,6 +288,7 @@ class Cluster:
             if p.is_file()
             and not p.name.endswith((".lock", ".log.failed"))
             and not p.name.startswith(".")
+            and not p.parent.parent.name.startswith(".saved-boots-")
         }
         return there | {q.vm for q in host.procs.values()} | set(self.there.vms)
 
@@ -405,63 +413,416 @@ def _qemus(events: list[str]) -> list[str]:
     return found
 
 
+def _forks(*names: str) -> dict[str, bool]:
+    return {n: VMInfo.load(n).cluster_fork for n in names}
+
+
+def _saved(host: Host) -> list[Path]:
+    """The directories of boots, saved or half saved."""
+    return [p for p in host.overlays.glob(".saved-boots-*/*") if p.is_dir()]
+
+
 def test_nodes_alike_boot_once(
     cluster: Cluster, forking: list[str], capsys: pytest.CaptureFixture[str]
 ) -> None:
     assert cluster.create(*forking) == 0
-    assert _qemus(cluster.host.take()) == ["s1", "c1", "c1+", "c2+"]
-    out = capsys.readouterr().out
-    assert "  c1: booting for c2 too\n" in out
-    assert {n: VMInfo.load(n).cluster_fork for n in ("s1", "c1", "c2")} == {
+    took = _qemus(cluster.host.take())
+    # The kinds are in no particular order.
+    assert took[:2] == ["s1", "c1"]
+    assert sorted(took[2:]) == ["c1+", "c2+", "s1+"]
+    err = capsys.readouterr().err
+    assert "  s1: saving its boot, for the next VMs like it\n" in err
+    assert "  c1: saving its boot, for c2 and the next VMs like it\n" in err
+    assert _forks("s1", "c1", "c2") == dict.fromkeys(("s1", "c1", "c2"), True)
+    assert len(_saved(cluster.host)) == 2
+
+
+def _create(host: Host, name: str, *words: str) -> list[str]:
+    """Create a VM; the QEMUs it took."""
+    host.take()
+    argv = ("create", name, "--target", "rocky9", "--owner", "me", *words)
+    assert host.ltvm(*argv) == 0
+    return _qemus(host.take())
+
+
+def test_the_next_vm_of_a_kind_does_not_boot(
+    cluster: Cluster, forking: list[str]
+) -> None:
+    host = cluster.host
+    assert _create(host, "v1") == ["v1", "v1+"]
+    assert _create(host, "v2") == ["v2+"]
+    assert _create(host, "v3", "--no-fork") == ["v3"]
+    assert _create(host, "v4", "--mem", "4096") == ["v4", "v4+"]
+    assert _forks("v1", "v2", "v3") == {"v1": True, "v2": True, "v3": False}
+    # No node of a cluster has timewarp's kernel arguments.
+    assert cluster.create(*SPECS) == 0
+
+
+def test_a_fetch_saves_the_boot_of_the_default_vm(
+    cluster: Cluster, forking: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    host = cluster.host
+    vm_create.save_default_boot("rocky9")
+    assert (
+        "Saving a boot of rocky9, for the next VMs" in capsys.readouterr().out
+    )
+    name = f"saved-boot-{os.getpid()}"
+    assert _qemus(host.take()) == [name, f"{name}+"]
+    # Nothing of the VM that it took is left.
+    assert [f for f in _files() if f.startswith(name)] == []
+    assert len(_saved(host)) == 1
+    vm_create.save_default_boot("rocky9")
+    assert _qemus(host.take()) == [] and capsys.readouterr().out == ""
+    assert _create(host, "v1") == ["v1+"]
+
+
+def test_a_fetch_says_why_it_saves_no_boot(
+    cluster: Cluster,
+    forking: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def said() -> str:
+        vm_create.save_default_boot("rocky9")
+        assert _qemus(cluster.host.take()) == []
+        err: str = capsys.readouterr().err
+        return err
+
+    def full(*_a: object, **_kw: object) -> None:
+        vm_create.die("not enough free host memory\n  requested: 2048 MiB")
+
+    told = "No boot of rocky9 is saved, so the first VM will boot: "
+    with monkeypatch.context() as mp:
+        mp.setattr(vm_create, "room_for", full)
+        assert said() == f"{told}not enough free host memory\n"
+    with monkeypatch.context() as mp:
+        mp.setattr(suite_fork, "host_problem", lambda: "no KVM")
+        assert said() == f"{told}no KVM\n"
+    # Nothing there forks, so nothing is missing.
+    monkeypatch.setattr(suite_fork, "host_arch", lambda: "aarch64")
+    assert said() == ""
+
+
+def test_what_a_killed_create_half_saved_goes(
+    cluster: Cluster, forking: list[str]
+) -> None:
+    _create(cluster.host, "v1")
+    (whole,) = _saved(cluster.host)
+    half = whole.rename(whole.with_name(f".new-{whole.name}-x"))
+    assert _create(cluster.host, "v2") == ["v2", "v2+"]
+    assert _saved(cluster.host) == [whole] and not half.exists()
+
+
+def test_a_vm_boots_when_its_boot_cannot_be_saved(
+    cluster: Cluster,
+    forking: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def freeze(vm: VMInfo, _path: Path, _ram: Path) -> None:
+        raise RuntimeError("no channel")
+
+    monkeypatch.setattr(vm_fork, "freeze_node", freeze)
+    assert _create(cluster.host, "v1") == ["v1", "v1"]
+    assert (
+        "v1: its boot is not saved: v1: no channel" in capsys.readouterr().err
+    )
+    assert _forks("v1") == {"v1": False}
+    assert _saved(cluster.host) == []
+
+
+def test_a_vm_boots_when_its_saved_boot_does_not_start(
+    cluster: Cluster,
+    forking: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert _create(cluster.host, "v1") == ["v1", "v1+"]
+
+    def fork(_groups: object, _wait: int) -> None:
+        raise RuntimeError("no state")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(vm_fork, "fork_nodes", fork)
+        assert _create(cluster.host, "v2") == ["v2"]
+    assert "no state; booting instead\n" in capsys.readouterr().err
+    assert _forks("v1", "v2") == {"v1": True, "v2": False}
+    # Nor is it there for the next one.
+    assert _create(cluster.host, "v3") == ["v3", "v3+"]
+
+
+def _no_fork(_groups: object, _wait: int) -> None:
+    raise RuntimeError("no state")
+
+
+def test_a_vm_that_boots_after_all_waits_for_the_room_of_a_boot(
+    cluster: Cluster,
+    forking: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    host = cluster.host
+    _create(host, "v1")
+    asked: list[bool] = []
+    room_for = vm_create.room_for
+
+    def room(
+        vms: list[VMInfo], *args: Any, **kw: Any
+    ) -> contextlib.AbstractContextManager[None]:
+        (vm,) = vms
+        asked.append(vm.resumes)
+        if vm.name == "v3" and not vm.resumes:
+            vm_create.die("not enough free host memory")
+        return room_for(vms, *args, **kw)
+
+    monkeypatch.setattr(vm_create, "room_for", room)
+    with monkeypatch.context() as mp:
+        mp.setattr(vm_fork, "fork_nodes", _no_fork)
+        assert _create(host, "v2") == ["v2"]
+        assert asked == [True, False]
+        assert host.ltvm("create", "v3", "--target", "rocky9") != 0
+    assert "not enough free host memory" in capsys.readouterr().err
+    assert not [f for f in _files() if f.startswith("v3")]
+
+
+def test_the_room_of_a_resumed_vm_is_not_that_of_a_boot() -> None:
+    vm = VMInfo("v1", "192.0.2.1", resumes=True)
+    with launch_hold.reserve([vm]):
+        assert admission.reserved([vm])
+        assert not admission.reserved([replace(vm, resumes=False)])
+
+
+def test_a_vm_destroyed_meanwhile_does_not_come_back(
+    cluster: Cluster,
+    forking: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    host = cluster.host
+    _create(host, "v1")
+
+    def fork(_groups: object, _wait: int) -> None:
+        VMInfo.load("v2").info_path.unlink()
+        raise RuntimeError("its overlay is gone")
+
+    monkeypatch.setattr(vm_fork, "fork_nodes", fork)
+    assert host.ltvm("create", "v2", "--target", "rocky9") != 0
+    assert "v2 was destroyed meanwhile" in capsys.readouterr().err
+    assert not VMInfo("v2", "").info_path.exists()
+    assert len(_saved(host)) == 1
+
+
+def test_the_root_disk_of_a_vm_made_meanwhile_is_left_alone(
+    cluster: Cluster,
+    forking: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    host = cluster.host
+    publish = saved_boot.Boot.publish
+
+    def saved(boot: saved_boot.Boot, store: saved_boot.Store) -> None:
+        publish(boot, store)
+        theirs = VMInfo.load("v1")
+        theirs.created += 1
+        theirs.save()
+        theirs.overlay_path.write_text("theirs")
+
+    monkeypatch.setattr(saved_boot.Boot, "publish", saved)
+    assert host.ltvm("create", "v1", "--target", "rocky9") != 0
+    assert "v1 was destroyed meanwhile" in capsys.readouterr().err
+    assert VMInfo.load("v1").overlay_path.read_text() == "theirs"
+    assert _qemus(host.take()) == ["v1"]
+
+
+def test_an_interrupt_keeps_the_saved_boot(
+    cluster: Cluster, forking: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = cluster.host
+    _create(host, "v1")
+    killed = threading.Event()
+
+    def finish_boot(vm: VMInfo, **_kw: object) -> None:
+        signal.pthread_kill(threading.main_thread().ident or 0, signal.SIGINT)
+        killed.wait(10)
+        _die("its QEMU is gone")(vm)
+
+    undo = vm_create._undo
+
+    def undoing(*args: Any) -> None:
+        killed.set()
+        undo(*args)
+
+    monkeypatch.setattr(vm_create, "_finish_boot", finish_boot)
+    monkeypatch.setattr(vm_create, "_undo", undoing)
+    with pytest.raises(KeyboardInterrupt):
+        host.ltvm("create", "v2", "--target", "rocky9")
+    assert len(_saved(host)) == 1
+
+
+def test_a_restarted_vm_has_the_clock_of_any_other(
+    cluster: Cluster, forking: list[str]
+) -> None:
+    def clocks() -> list[bool]:
+        return ["kvm-clock" in e for e in host.take() if "console=" in e]
+
+    host = cluster.host
+    host.take()
+    assert host.ltvm("create", "v1", "--target", "rocky9") == 0
+    assert clocks() == [True, True]
+    assert host.ltvm("stop", "v1") == 0 and host.ltvm("start", "v1") == 0
+    assert clocks() == [False]
+
+
+def test_an_image_may_go_while_a_create_waits_for_disk_room(
+    cluster: Cluster, forking: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    picked = vm_create._pick
+    old = Path(VMInfo.load(_create(cluster.host, "v1")[0]).image)
+    gone = old.with_name("gone.ext4")
+    gone.write_bytes(old.read_bytes())
+    waited = False
+
+    def pick(args: argparse.Namespace, vm: VMInfo) -> None:
+        picked(args, vm)
+        if not waited:
+            vm.image = str(gone)
+
+    def take_disk(*_a: object) -> bool:
+        nonlocal waited
+        waited = True
+        gone.unlink()
+        return True
+
+    monkeypatch.setattr(vm_create, "_pick", pick)
+    monkeypatch.setattr(vm_create, "_take_disk", take_disk)
+    assert _create(cluster.host, "v2") == ["v2+"]
+
+
+def test_no_artifact_is_locked_while_another_create_saves(
+    cluster: Cluster, forking: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = cluster.host
+    _create(host, "v1")
+    (boot,) = _saved(host)
+    kept = boot.rename(boot.with_name("kept"))
+    store = saved_boot.Store()
+    saving = store.lock(boot.name, fcntl.LOCK_EX)
+    assert saving is not None
+    picking = vm_create._picking
+    locked = False
+
+    @contextlib.contextmanager
+    def pick(specs: list[argparse.Namespace]) -> Iterator[None]:
+        nonlocal locked
+        with picking(specs):
+            locked = True
+            yield
+        locked = False
+
+    def sleep(seconds: float) -> None:
+        if kept.exists():
+            assert not locked
+            kept.rename(boot)
+            saving.close()
+        waited(seconds)
+
+    waited = vm_create.time.sleep
+    monkeypatch.setattr(vm_create, "_picking", pick)
+    monkeypatch.setattr(vm_create.time, "sleep", sleep)
+    assert _create(host, "v2") == ["v2+"]
+
+
+@pytest.mark.parametrize("dropped", [True, False])
+def test_sudo_saves_a_boot_as_the_user_or_not_at_all(
+    cluster: Cluster,
+    forking: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    dropped: bool,
+) -> None:
+    uid = os.geteuid()
+    monkeypatch.setattr(vm_create.os, "geteuid", lambda: 0)
+
+    def drop() -> bool:
+        if dropped:
+            monkeypatch.setattr(vm_create.os, "geteuid", lambda: uid)
+        return dropped
+
+    monkeypatch.setattr(rootless, "drop_to_sudo_user", drop)
+    vm_create.save_default_boot("rocky9")
+    assert len(_saved(cluster.host)) == int(dropped)
+
+
+def test_a_saved_boot_whose_vm_does_not_come_up_goes(
+    cluster: Cluster, forking: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = cluster.host
+    _create(host, "v1")
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            vm_create, "_finish_boot", lambda vm, **_kw: _die("no ssh")(vm)
+        )
+        assert host.ltvm("create", "v2", "--target", "rocky9") != 0
+    assert _saved(host) == []
+
+
+def test_a_cache_that_is_not_ours_is_not_used(
+    cluster: Cluster,
+    forking: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    host = cluster.host
+    _create(host, "v1")
+    (boot,) = _saved(host)
+    uid = os.geteuid()
+    theirs = boot.parent.with_name(f".saved-boots-{uid + 1}")
+    boot.parent.rename(theirs)
+    monkeypatch.setattr(saved_boot.os, "geteuid", lambda: uid + 1)
+    monkeypatch.setattr(rootless, "ready", lambda: True)
+    assert _create(host, "v2") == ["v2"]
+    assert f"{theirs} belongs to another user" in capsys.readouterr().err
+
+
+def test_a_cluster_without_forks_boots_each_node(
+    cluster: Cluster, forking: list[str]
+) -> None:
+    assert cluster.create(*forking, "--no-fork") == 0
+    assert _qemus(cluster.host.take()) == ["s1", "c1", "c2"]
+    assert _saved(cluster.host) == []
+
+
+def test_a_failover_pair_boots_and_the_others_fork(
+    cluster: Cluster, forking: list[str]
+) -> None:
+    assert cluster.create(*forking, "--failover", "s2=s1") == 0
+    assert _forks("s1", "s2", "c1", "c2") == {
         "s1": False,
+        "s2": False,
         "c1": True,
         "c2": True,
     }
-    assert not list(cluster.host.overlays.glob(".cluster-boot-*"))
 
 
-@pytest.mark.parametrize(
-    "words", [("--no-fork",), ("--failover", "s2=s1")], ids=lambda w: w[0]
-)
-def test_a_cluster_that_boots_each_node(
-    cluster: Cluster, forking: list[str], words: tuple[str, ...]
-) -> None:
-    assert cluster.create(*forking, *words) == 0
-    assert not any("+" in name for name in _qemus(cluster.host.take()))
-
-
-def test_a_failed_fork_leaves_no_boot_and_no_node(
+def test_a_failed_fork_leaves_no_node(
     cluster: Cluster, forking: list[str], capsys: pytest.CaptureFixture[str]
 ) -> None:
     cluster.up = {"c2": _die("no")}
     assert cluster.create(*forking) == 1
     assert capsys.readouterr().err.endswith("error: c2: no\n")
     assert cluster.left() == set()
-    assert not list(cluster.host.overlays.iterdir())
+    assert all((d / saved_boot.MANIFEST).exists() for d in _saved(cluster.host))
 
 
-ALIKE = VMInfo(
-    "c1",
-    "",
-    os_id="rocky9",
-    variant="base",
-    arch="x86_64",
-    image="i",
-    kernel="k",
-    mem=2048,
-    vcpus=2,
-)
+PLAIN = VMInfo("c1", "", os_id="rocky9", mem=2048, vcpus=2)
 
 
 @pytest.mark.parametrize(
     "own",
     [
-        {"kernel_args": "quiet"},
         {"nics": ["tcp"]},
         {"numa_nodes": 2},
         {"host_node": 0},
-        {"variant": "selinux"},
-        {"os_id": "rocky10"},
         {"arch": "aarch64"},
         {"nvme_sizes": [1 << 30]},
         {"ost_pi": "512"},
@@ -469,25 +830,71 @@ ALIKE = VMInfo(
         {"p2pmem": "64M"},
         {"backend": "whpx"},
         {"kdump": True},
-        {"kernel": "l"},
-        {"image": "j"},
-        {"mem": 4096},
-        {"vcpus": 4},
-        {"ost_disks": 1},
-        {"disk_size": 1 << 30},
-        {"root_size": 1 << 30},
+        {"share_disks": True},
+        {"disks_from": "c1"},
+        {"fork_ram": "/ram"},
     ],
     ids=lambda o: next(iter(o)),
 )
-def test_a_node_boots_alone_with(
+def test_a_vm_always_boots_with(
     forking: list[str], monkeypatch: pytest.MonkeyPatch, own: dict[str, Any]
 ) -> None:
     monkeypatch.setattr(rootless, "ready", lambda: True)
     monkeypatch.setattr(host_dump, "kdump_wanted", lambda vm: bool(vm.kdump))
-    c2, c3 = replace(ALIKE, name="c2"), replace(ALIKE, name="c3", **own)
-    assert vm_create._alike([ALIKE, c3, c2], True) == [[ALIKE, c2]]
-    assert vm_create._alike([ALIKE, c3], True) == []
-    assert vm_create._alike([ALIKE, c2], False) == []
+    assert vm_create._forkable([PLAIN, replace(PLAIN, **own)]) == [PLAIN]
+
+
+@pytest.mark.parametrize(
+    ("own", "same"),
+    [
+        ({"name": "c2", "ip": "192.0.2.9", "mac": "52:54", "tap": "t2"}, True),
+        ({"owner_id": "you", "creator": "you", "created": 5.0}, True),
+        ({"mdt_disks": 1, "ost_disks": 1}, True),  # two disks, as below
+        ({"timewarp": "on"}, True),
+        ({"ost_disks": 1}, False),
+        ({"kernel_args": "quiet"}, False),
+        ({"mem": 4096}, False),
+        ({"vcpus": 4}, False),
+        ({"disk_size": 1 << 30}, False),
+        ({"root_size": 1 << 30}, False),
+        ({"os_id": "rocky10"}, False),
+        ({"variant": "selinux"}, False),
+        ({"guest_reclaim": False}, False),
+        ({"init_on_free": False}, False),
+        ({"no_ksm": True}, False),  # not init_on_free, by default
+        ({"disk_cache": "none"}, False),
+    ],
+    ids=lambda o: next(iter(o)) if isinstance(o, dict) else "",
+)
+def test_vms_of_a_kind_differ_only_in(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    own: dict[str, Any],
+    same: bool,
+) -> None:
+    for name in ("image", "vmlinuz"):
+        (tmp_path / name).touch()
+    monkeypatch.setattr(saved_boot, "_host", dict)
+    monkeypatch.setattr(guest_reclaim, "is_macos", lambda: False)
+    monkeypatch.setattr(guest_reclaim, "_ksm_may_run", lambda: True)
+    monkeypatch.setattr(guest_reclaim, "_modinfo", lambda _vm: None)
+    monkeypatch.setattr(
+        qemu_run, "qemu_binary_for_arch", lambda _a: str(tmp_path / "image")
+    )
+    monkeypatch.setattr(
+        qemu_run,
+        "accel_options",
+        lambda *_a: SimpleNamespace(machine="q35", cpu="host", args=[]),
+    )
+    vm = replace(
+        PLAIN,
+        image=str(tmp_path / "image"),
+        kernel=str(tmp_path / "vmlinuz"),
+        mdt_disks=0,
+        ost_disks=2,
+    )
+    other = replace(vm, **own)
+    assert (saved_boot.key_of(other) == saved_boot.key_of(vm)) == same
 
 
 # -- once the nodes are up -----------------------------------------------
@@ -723,7 +1130,7 @@ def test_an_interrupt_at_any_step_leaves_nothing(
             rc = cluster.host.ltvm(*command)
         except KeyboardInterrupt:
             assert cluster.left() == others, stop_at
-            assert not list(cluster.host.overlays.glob(".cluster-boot-*"))
+            assert not list(cluster.host.overlays.glob(".saved-boots-*/.new-*"))
             continue
         assert rc == 0 and steps.seen < stop_at
         break

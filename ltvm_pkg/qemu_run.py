@@ -851,12 +851,13 @@ def _boot_address(vm: VMInfo) -> tuple[str, str, str]:
     return vm.ip, vm.mac, "10.77.0.2" if vm.fork_ram else GATEWAY
 
 
-def _clock_args(vm: VMInfo) -> str:
-    """The guest kernel's tick and clock arguments under KVM."""
+def _clock_args(vm: VMInfo, *, forks: bool) -> str:
+    """The guest kernel's tick and clock arguments under KVM.  *forks*: it
+    starts from a saved boot, or is to be saved as one."""
     if vm.arch not in ("", "x86_64") or vm_state.accel_for("x86_64") != "kvm":
         return ""
     args = KVM_TICK_ARGS if periodic_tick() else ""
-    if vm.fork_ram or vm.cluster_fork:
+    if vm.fork_ram or forks:
         args += " clocksource=kvm-clock"
     elif tsc_clock():
         args += KVM_TSC_CLOCK_ARGS
@@ -1528,7 +1529,10 @@ def _start_qemu(
         bridge_addresses.verify_start(vm)
     except bridge_addresses.AddressError as exc:
         die(str(exc))
-    boot_args = _boot_args(vm, _clock_args(vm), guest_reclaim.kernel_args(vm))
+    forks = vm.cluster_fork and (incoming or ram is not None)
+    boot_args = _boot_args(
+        vm, _clock_args(vm, forks=forks), guest_reclaim.kernel_args(vm)
+    )
 
     # Every refusal comes before the TAPs below: nothing removes them
     # if launch dies before QEMU starts.

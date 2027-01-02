@@ -67,6 +67,7 @@ goes with the modules it calls.  For one that is not listed: `grep -l
 | `suite_plan.py`, `queue_plan.py`, `suite_needs.py`, `suite_mdts.py`, `suite_nested.py`, `suite_slow.py`, `suite_inspect.py`, `suite_timings.py`, `ltsh_*.py`, `suite-data/` | [queue-planning.md](docs/internals/queue-planning.md) |
 | `suite_dial.py`, `suite_changes.py`; `--dial`, `--must-run`, `--changed-since` | [queue-dial.md](docs/internals/queue-dial.md) |
 | `suite_shape.py`; `--shape`, the VMs' default size | [queue-shapes.md](docs/internals/queue-shapes.md) |
+| `saved_boot.py`, `vm_create.py` (how a create skips the boot) | [saved-boots.md](docs/internals/saved-boots.md), [SAVED_BOOTS.md](docs/SAVED_BOOTS.md) |
 | `queue_forks.py`, `suite_fork.py`, `vm_fork.py`, `fork_net.py`, `fork_cache.py`, `fork_idle.py`, `shmrdma/daemon/forknet.c` | [queue-forks.md](docs/internals/queue-forks.md) |
 | `queue_mounts.py`, `mount_state.py`; mounts kept between jobs, `suite queue --snapshots` | [queue-mounts.md](docs/internals/queue-mounts.md) |
 | `suite_upgrade.py`, `upgrade-files.sh`; `suite queue --server-tree` | [interop-and-upgrade.md](docs/internals/interop-and-upgrade.md) |

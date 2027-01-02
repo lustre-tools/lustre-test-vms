@@ -147,6 +147,9 @@ class TestTwoAdmitters:
         assert not dr.admit(15 * G, child, statvfs=st, extra_root=6 * G).ok
         assert dr.admit(15 * G, child, statvfs=st, extra_root=4 * G).ok
         assert dr.admit(15 * G, parent, statvfs=st) is None
+        # Nor does it replace what a create reserved for its own VM.
+        assert dr.admit(15 * G, parent, statvfs=st, extra_root=1).ok
+        assert dr.admit(15 * G, parent, statvfs=st) is None
         other = replace(
             parent, name="co2", nodes=("co2-a",), root=2 * G, data=0
         )

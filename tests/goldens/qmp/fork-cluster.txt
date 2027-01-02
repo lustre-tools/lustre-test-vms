@@ -391,6 +391,10 @@ signal SIGTERM tpl-mds1
 signal SIGTERM tpl-oss1
 signal SIGTERM tpl-c1
 signal SIGTERM tpl-c2
+$ fallocate --dig-holes @ROOT@/forks/template/tpl-mds1/guest.ram
+$ fallocate --dig-holes @ROOT@/forks/template/tpl-oss1/guest.ram
+$ fallocate --dig-holes @ROOT@/forks/template/tpl-c1/guest.ram
+$ fallocate --dig-holes @ROOT@/forks/template/tpl-c2/guest.ram
 > launch a worker
 fork network up
 $ @ROOT@/qemu/bin/qemu-img create -q -f qcow2 -F qcow2 -b @ROOT@/forks/template/tpl-mds1/root.qcow2 @ROOT@/vms/overlays/wrk-mds1.qcow2

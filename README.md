@@ -574,27 +574,13 @@ mean the VM, and the `cluster` commands mean the cluster; a create that
 makes such a pair says so.  `ltvm destroy` removes VMs only, and names
 `ltvm cluster destroy` for a cluster.
 
-On Linux x86_64 with fork-capable KVM QEMU, `cluster create` boots
-matching local Rocky 9 nodes once per disk layout. Each node resumes
-before Lustre starts, with a private copy of the root disk and its own
-hostname, MAC, IP and SSH host keys. Guest RAM pages stay shared until
-a node writes them. This works for groups of servers as well as clients.
-Memory admission still counts every node. How much memory this saves
-depends on the workload and how many pages KSM would otherwise merge.
-
-Use `cluster create --no-fork` for independent boots, for example when
-testing early boot. During the initial boot, `fc_name` and `fc_ip` in
-`/proc/cmdline` describe the source node. Use `hostname` and `ip addr`
-for the running node. Creation removes the temporary files, but the
-RAM file still occupies disk space while QEMU maps it. Later starts
-boot from each node's own disk.
-
-Nodes with per-node target, kernel, variant, NIC or NVMe overrides boot
-independently. So do clusters with failover, extra networks, custom
-kernel arguments, kdump, NUMA placement or insufficient disk space for
-the temporary RAM files. The queue uses the same QEMU restore code.
-It boots its template nodes independently so it can save each node's
-mounted state and reuse the entire cluster on isolated networks.
+On an x86_64 Linux host with KVM, `create` and `cluster create` start a VM
+from the saved state of one like it that has booted before, which takes
+about 4 seconds and shares memory. `ltvm target fetch` and the image
+builds save the first one. Use `--no-fork` to boot a VM from the start, to
+test the boot or to measure how fast something is. See
+[docs/SAVED_BOOTS.md](docs/SAVED_BOOTS.md) for which VMs always boot and
+what the saved boots use.
 
 `cluster deploy --image-lustre` builds and installs nothing: the nodes
 run the Lustre their images were built with (a fetched image's packaged

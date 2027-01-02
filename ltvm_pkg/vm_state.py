@@ -843,6 +843,9 @@ class VMInfo:
 
     # Keep the serial port and VM generation ID across snapshot restores.
     cluster_fork: bool = False
+    # It is about to start from a saved boot, not to boot; for admission,
+    # and not in its record.
+    resumes: bool = False
     fork_ram: str = ""
     fork_network: str = ""
     fork_hostname: str = ""

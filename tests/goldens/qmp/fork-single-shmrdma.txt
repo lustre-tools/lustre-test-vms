@@ -135,6 +135,7 @@ $ cp --sparse=always --reflink=never @ROOT@/vms/overlays/tpl-disk4.img @ROOT@/fo
 $ cp --sparse=always --reflink=never @ROOT@/vms/overlays/tpl-disk5.img @ROOT@/forks/.new/tpl/disk5.raw
 $ cp --sparse=always --reflink=never @ROOT@/vms/overlays/tpl-disk6.img @ROOT@/forks/.new/tpl/disk6.raw
 signal SIGTERM tpl
+$ fallocate --dig-holes @ROOT@/forks/template/tpl/guest.ram
 > launch a worker
 $ @ROOT@/qemu/bin/qemu-img create -q -f qcow2 -F qcow2 -b @ROOT@/forks/template/tpl/root.qcow2 @ROOT@/vms/overlays/wrk.qcow2
 $ @ROOT@/qemu/bin/qemu-img create -q -f qcow2 -F raw -b @ROOT@/forks/template/tpl/disk1.raw @ROOT@/vms/overlays/wrk-disk1.img

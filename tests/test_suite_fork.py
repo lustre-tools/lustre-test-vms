@@ -2130,6 +2130,33 @@ def test_a_base_fork_has_the_layout_of_its_shape(tmp_path, monkeypatch):
     assert grown == ["vf2"]
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="has no memfd")
+def test_another_process_can_open_the_ram_of_one_that_was_root():
+    code = """
+import ctypes, subprocess
+from ltvm_pkg import vm_fork
+from ltvm_pkg.vm_state import VMInfo
+ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)  # as setuid() leaves it
+with vm_fork.memory_file(VMInfo("v", "", mem=1)) as path:
+    subprocess.run(["cmp", "-n", "9", path, "/dev/zero"], check=True)
+"""
+    subprocess.run(
+        [sys.executable, "-c", code], check=True, cwd=Path(__file__).parents[1]
+    )
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="macOS punches no holes")
+def test_the_zeros_of_a_template_take_no_room(tmp_path):
+    ram = tmp_path / "guest.ram"
+    ram.write_bytes(bytes(1 << 20) + b"x")
+    ram.chmod(0o400)  # as freeze() leaves it
+    before = ram.stat()
+    vm_fork.free_zeros(ram)
+    after = ram.stat()
+    assert after.st_blocks < before.st_blocks and after.st_size == (1 << 20) + 1
+    assert after.st_mode == before.st_mode
+
+
 @pytest.mark.usefixtures("portable_copy")
 def test_cluster_boot_shares_ram_and_copies_each_root(tmp_path, monkeypatch):
     from ltvm_pkg import vm_net
@@ -2173,10 +2200,12 @@ def test_cluster_boot_shares_ram_and_copies_each_root(tmp_path, monkeypatch):
         vm.save()
     for kept, (first, *_) in groups.items():
         kept.mkdir()
-        (kept / vm_fork.RAM).write_text(first.name)
+        ram = tmp_path / "ram"
+        ram.write_text(first.name)
         first.overlay_path.write_text(first.name)
-        vm_fork.freeze_node(first, kept, 30)
-        assert not first.overlay_path.exists()
+        vm_fork.freeze_node(first, kept, ram)
+        # It can still boot, should this create be killed now.
+        assert first.overlay_path.read_text() == first.name
     vm_fork.fork_nodes(groups, 0)
     for vm in nodes:
         saved = VMInfo.load(vm.name)

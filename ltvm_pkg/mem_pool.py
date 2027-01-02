@@ -19,7 +19,8 @@ QEMU may still take past what it is expected to hold: any of them may go
 to its worst case, but not all at once.
 
 How a guest counts depends on whether a queue's watcher may evict it
-(mem_watch.evictable) and on whether it has settled (has run SETTLED_S):
+(mem_watch.evictable) and on whether it has settled (has run SETTLED_S,
+or went on from a saved state):
 
 - An evictable guest (made by a suite queue whose watcher is running,
   and whose job has not reached ``packing_evictions``) is expected to
@@ -35,7 +36,10 @@ How a guest counts depends on whether a queue's watcher may evict it
   (PEAKS) while KSM merges, all of its ``-m`` when KSM does not.  That
   is what it takes for a minute as it boots, all nodes of a cluster at
   once: six 1536 MiB nodes on Sookie held 1.37 to 1.58 GB each, then
-  0.4 to 0.7.  Once settled it counts as an evictable one does, and
+  0.4 to 0.7.  A guest that starts from a saved boot (saved_boot) or a
+  memory snapshot has settled at once, as no boot is to come: 2 GiB ones
+  held 0.07 of it after their start on Sookie, and while suites ran 0.20
+  (sd 0.10), at most 0.63.  Once settled it counts as an evictable one does, and
   what is left to its worst case goes into swing, a cluster's nodes
   together, since one test loads them all.  So a lone VM or cluster
   still counts at its worst case, while many share the room, and no
@@ -159,9 +163,10 @@ import re
 import statistics
 import threading
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import NamedTuple
 
 from . import host_ksm, mac_host, resource_estimate, sizes
 from .host_setup import is_macos
@@ -246,6 +251,8 @@ class Guest:
     evictable: bool = False
     unmerged: bool = False
     age: float = 0.0  # seconds since QEMU started
+    # Its QEMU started with a saved state (resumed): no boot is to come.
+    resumed: bool = False
     owner: str = ""  # its owner id (a suite queue's: suite-queue:<dir>)
     # Booted with guest reclaim's arguments (guest_reclaim.booted_with).
     reclaim: bool = False
@@ -257,6 +264,16 @@ class Guest:
     # What it has swapped out, MiB; None when what it uses is not known
     # (swapped_mb).
     swapped: int | None = 0
+
+
+class New(NamedTuple):
+    """A guest to find room for."""
+
+    mem: int  # -m, MiB
+    kind: str
+    unmerged: bool
+    evictable: bool
+    resumed: bool = False  # as Guest's
 
 
 @dataclass(frozen=True)
@@ -557,7 +574,7 @@ def plan(
     reserve: int,
     guests: list[Guest],
     tenants: list[Tenant],
-    new: list[tuple[int, str, bool, bool]],
+    new: Sequence[New | tuple[int, str, bool, bool]],
     packing: Packing,
     ksm: bool,
     reclaim: bool = False,
@@ -565,14 +582,14 @@ def plan(
     limits: tuple[Limit, ...] = (),
     shares: dict[str, float] | None = None,
 ) -> Room:
-    """The pooled count for guests *new* ((MiB, kind, unmerged,
-    evictable) each, booted with guest reclaim when *reclaim*) on a
-    host with *available* MiB, *guests* and *tenants* running.
+    """The pooled count for guests *new* (with guest reclaim when
+    *reclaim*) on a host with *available* MiB, *guests* and *tenants*
+    running.
 
-    Evictable guests and settled ones pool: each counts at its kind's
-    mean share and adds its variance to the shared margin.  Any other
-    guest, a new one that nobody may evict too, counts at its own worst
-    case (fixed_share; packing_others instead for a running one when
+    Evictable guests, settled ones and resumed ones pool: each counts at
+    its kind's mean share and adds its variance to the shared margin.  Any
+    other guest, a new one that nobody may evict too, counts at its own
+    worst case (fixed_share; packing_others instead for a running one when
     set).  A settled guest that nobody may evict is expected to grow to
     its share less what it has swapped out, which is left to its swing.
 
@@ -600,7 +617,7 @@ def plan(
         share = share_of(g.kind, g.reclaim)
         spread = None
         swing = 0
-        settles = g.age >= SETTLED_S and not is_macos()
+        settles = (g.resumed or g.age >= SETTLED_S) and not is_macos()
         if g.unmerged and (g.evictable or g.forked or not settles):
             want = expect = g.mem
             up = max(0, want + QEMU_EXTRA_MB - g.held)
@@ -671,10 +688,12 @@ def plan(
         group = t.name if t.kind == "build" else "other QEMUs"
         counts.append(_Count(t.cgroup, t.growth, None, t.swing, group))
     new_spreads = []
+    new_evictable = []
+    new_swing = 0
     others = sum(t.growth for t in tenants)
     need = 0
     fixed = 0
-    for mem, kind, unmerged, evict in new:
+    for mem, kind, unmerged, evict, resumed in (New(*n) for n in new):
         if unmerged:
             need += mem
             fixed += 0 if evict else mem
@@ -685,24 +704,35 @@ def plan(
             worst = math.ceil(
                 fixed_share(kind, ksm, mean, packing.overcommit) * mem
             )
-            need += worst
-            fixed += worst
+            if not resumed or is_macos():
+                need += worst
+                fixed += worst
+                continue
+            use = guest_estimate(mem, kind, ksm, reclaim, share=share)
+            expect = min(worst, math.ceil(use.mean))
+            need += expect
+            if worst > expect:
+                new_swing += worst - expect
+                new_spreads.append(min(use.spread, worst - expect))
             continue
         use = guest_estimate(
             mem, kind, ksm, reclaim, history=new_memory, share=share
         )
         need += math.ceil(use.mean)
         new_spreads.append(use.spread)
+        new_evictable.append(use.spread)
 
     def margin_of(counts: list[_Count]) -> int:
         spreads = [c.spread for c in counts if c.spread is not None]
-        pool = margin(spreads + new_spreads, packing, _biggest_swing(counts)[0])
+        # The new ones start together, as the nodes of one cluster.
+        most = max(new_swing, _biggest_swing(counts)[0])
+        pool = margin(spreads + new_spreads, packing, most)
         # A few guests need no more than all their worst cases.
         evict = [
             c.spread for c in counts if c.spread is not None and not c.swing
         ]
-        apart = margin(evict + new_spreads, packing)
-        return min(pool, apart + sum(c.swing for c in counts))
+        apart = margin(evict + new_evictable, packing)
+        return min(pool, apart + new_swing + sum(c.swing for c in counts))
 
     def limit_room(limit: Limit) -> int:
         inside = [c for c in counts if limit.holds(c.cgroup)]
@@ -1022,6 +1052,15 @@ def build_owner(scope: str) -> str | None:
             if var.startswith("LTVM_OWNER_ID="):
                 return var.split("=", 1)[1]
     return None
+
+
+def resumed(pid: int) -> bool:
+    """Whether the QEMU *pid* started with the saved state of a guest."""
+    try:
+        argv = (PROC / str(pid) / "cmdline").read_bytes()
+    except OSError:
+        return False
+    return b"\0-incoming\0" in argv
 
 
 def started(pid: int) -> float | None:

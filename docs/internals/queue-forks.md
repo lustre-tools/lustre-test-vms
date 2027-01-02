@@ -1,8 +1,9 @@
 # The suite queue: forking workers from templates
 
 Read this before changing `queue_forks.py`, `suite_fork.py`,
-`vm_fork.py`, `fork_net.py`, `fork_cache.py`, `fork_idle.py`, or `--no-fork`.  A `ltvm create` or `cluster create`
-that shares a boot goes through the same code.
+`vm_fork.py`, `fork_net.py`, `fork_cache.py`, `fork_idle.py`, or
+`--no-fork`.  How `ltvm create` and `cluster create` start VMs from a saved
+boot is in [saved-boots.md](saved-boots.md).
 
 ## When a queue forks
 

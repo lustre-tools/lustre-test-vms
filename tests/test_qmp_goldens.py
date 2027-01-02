@@ -364,6 +364,8 @@ def test_fork_golden(
         # QEMU makes a missing file as big as the first node alone.
         ram = partial / "tpl" / vm_fork.RAM
         assert ram.stat().st_size == VMInfo.load("tpl").mem << 20
+    for node in nodes:  # which QEMU makes
+        (partial / node / vm_fork.RAM).touch()
 
     template = vm_fork.freeze(
         [VMInfo.load(node) for node in nodes],

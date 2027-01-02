@@ -509,7 +509,7 @@ def admit(
             # The queue reserved the nodes, but only create knows the
             # temporary space needed to boot them together.
             machine = Machine(
-                machine.name,
+                f"{machine.name} (temporary)",
                 (),
                 machine.root_dir,
                 extra_root,

@@ -18,9 +18,9 @@ kernel a VM on this host boots, and any prebuilt kernel
 (target_config.is_prebuilt_kernel), which ltvm cannot make again.
 
 A full scan (no target named) also offers the dead ltvm podman images
-(podman_gc.dead_tags) and this user's suite queue templates unused for
---template-days (fork_cache), and lists VMs left stopped for
---idle-days, which it never removes.
+(podman_gc.dead_tags) and this user's suite queue templates and saved
+boots unused for --template-days (fork_cache, saved_boot), and lists VMs
+left stopped for --idle-days, which it never removes.
 """
 
 from __future__ import annotations
@@ -35,7 +35,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ltvm_pkg import (
     artifact_lock,
@@ -60,6 +60,9 @@ from ltvm_pkg.paths import (
 )
 from ltvm_pkg.podman_run import rmtree as podman_rmtree
 from ltvm_pkg.target_config import is_prebuilt_kernel, kernel_dir_version_key
+
+if TYPE_CHECKING:
+    from ltvm_pkg.fork_cache import Cache
 
 
 @dataclass
@@ -491,14 +494,30 @@ def _scan_old_fetches(older_than_days: float | None) -> _TargetReport:
     return report
 
 
-def _scan_templates(days: float) -> _TargetReport:
-    """This user's suite queue templates nothing has forked for *days*.
-
-    A queue removes those whose inputs changed and keeps the rest under
-    a limit, but only when it runs, so the last one's stay for good.
-    """
+def _fork_sources() -> dict[str, tuple[Cache, str]]:
+    """Where this user has what VMs are forked from, by the kind that the
+    report gives it, and how it calls that."""
     from ltvm_pkg.fork_cache import Cache
+    from ltvm_pkg.saved_boot import Store
 
+    sources: dict[str, tuple[Cache, str]] = {
+        "fork-template": (Cache(), "suite queue template")
+    }
+    try:
+        sources["saved-boot"] = (Store(), "saved boot")
+    except OSError as e:
+        print(f"Saved boots are left alone: {e}", file=sys.stderr)
+    return sources
+
+
+def _scan_fork_sources(days: float) -> _TargetReport:
+    """This user's suite queue templates and saved boots that nothing has
+    forked for *days*.
+
+    A queue and a create remove those whose inputs changed and keep the
+    rest under a limit, but only when they run, so the last ones stay for
+    good.
+    """
     return _TargetReport(
         target="*",
         arch="*",
@@ -506,13 +525,14 @@ def _scan_templates(days: float) -> _TargetReport:
             _Candidate(
                 target="*",
                 arch="*",
-                kind="fork-template",
+                kind=kind,
                 path=t.path,
                 bytes=t.bytes,
-                reason=f"suite queue template unused for {days:g}+ days",
+                reason=f"{what} unused for {days:g}+ days",
                 age_days=t.age_days,
             )
-            for t in Cache().unused(days)
+            for kind, (cache, what) in _fork_sources().items()
+            for t in cache.unused(days)
         ],
     )
 
@@ -778,7 +798,6 @@ def cmd_prune(args: argparse.Namespace) -> int:
     arch_flag = getattr(args, "arch", None)
     target_arg = getattr(args, "target", None)
 
-    from ltvm_pkg.fork_cache import Cache
     from ltvm_pkg.target_config import list_targets
 
     if target_arg:
@@ -818,7 +837,7 @@ def cmd_prune(args: argparse.Namespace) -> int:
     # Their names do not say which target and arch they are of.
     if targets and not target_arg and not arch_flag:
         reports.append(_scan_old_fetches(older_than_days))
-        reports.append(_scan_templates(template_days))
+        reports.append(_scan_fork_sources(template_days))
 
     all_candidates = [c for r in reports for c in r.candidates]
     fetch_kept = [k for r in reports for k in r.fetch_kept]
@@ -875,6 +894,7 @@ def cmd_prune(args: argparse.Namespace) -> int:
                 c.path.unlink()
 
     if apply and all_candidates:
+        sources = _fork_sources()
         ordered = sorted(
             all_candidates, key=lambda c: len(c.path.parts), reverse=True
         )
@@ -889,8 +909,9 @@ def cmd_prune(args: argparse.Namespace) -> int:
                         if busy:
                             raise OSError(busy)
                         podman_rmtree(c.path)
-                elif c.kind == "fork-template":
-                    if busy := Cache().remove_unused(c.path, template_days):
+                elif c.kind in sources:
+                    cache, _ = sources[c.kind]
+                    if busy := cache.remove_unused(c.path, template_days):
                         raise OSError(busy)
                 else:
                     remove(c)
@@ -1134,7 +1155,7 @@ def add_parsers(sub: Subparsers, common: argparse.ArgumentParser) -> None:
         type=float,
         default=7,
         metavar="DAYS",
-        help="Prune this user's suite queue templates that no queue has "
-        "used for this long (default: 7)",
+        help="Prune this user's suite queue templates and saved boots "
+        "that no VM has started from for this long (default: 7)",
     )
     sp.set_defaults(func=cmd_prune)

@@ -32,6 +32,7 @@ OF_THE_CREATE = {
     "disk_floor",
     "host",
     "dry_run",
+    "no_fork",
     "wait",
 }
 

@@ -141,7 +141,7 @@ cluster's).
 `builds`: `libpod-*.scope` cgroups whose processes include make, cc1, ld
 or rpmbuild, at `BUILD_MB` (2 GiB) or their anon, kernel and shmem
 memory plus a quarter, whichever is more, within `memory.max`), then
-`plan()`, whose new guests are `(mem, kind, unmerged, evictable)`: each
+`plan()`, whose new guests are `mem_pool.New`: each
 evictable guest counts at the larger of what it holds now (`held_mb`:
 RSS less its KSM-merged pages times the share of merged pages that are
 copies, within about 10% of PSS and without the 17 ms smaps_rollup read)
@@ -155,12 +155,21 @@ KSM merging; 1.0 without) divided by `[memory] overcommit`, but not
 below its kind's share; or for a running one `packing_others` of it when
 set.
 
+One that starts from a saved state, new or running (`New.resumed`,
+`Guest.resumed`, from `-incoming` in its QEMU's command line), has settled
+at once, since the worst case of a young guest is its boot.  Creates mark
+those (`VMInfo.resumes`): all but the first of a kind that has no
+[saved boot](saved-boots.md).  New ones that start together share one swing,
+as a cluster's nodes do, so a big create gains little by this, and many
+creates one after another a lot: 26 VMs of 2 GiB in place of 10 on a 24 GB
+host with 20 GB available.
+
 An unmerged guest needs all of its `-m` to start; settled, it counts at
 the share a guest holds without KSM (`PRIORS[(False, kind)]`, its
 measured share kept apart as "single no-ksm"), with all of its `-m` as
 its worst case whatever `overcommit` and `packing_others` say.  A
-queue's unmerged guest, and a fork (`Guest.forked`), whose size is its
-measured budget, always count whole.
+queue's unmerged guest, and a queue's fork (`Guest.forked`), whose size is
+its measured budget, always count whole.
 
 ### Swap, swing, and why
 

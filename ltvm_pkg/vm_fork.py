@@ -55,6 +55,7 @@ MANIFEST = "manifest.json"
 _BUDGETS = "working-set.json"
 _TIMEOUT = 30
 MFD_CLOEXEC = 1
+PR_SET_DUMPABLE = 4
 _CLOCK = """
 import sys
 import time
@@ -252,6 +253,11 @@ printf 'READY\n' >&3
     .replace("@CLOCK@", _CLOCK)
     .replace("@ROUTES@", _ROUTES)
 )
+
+
+def guest_script_id() -> str:
+    """Identify what a guest runs as it is saved, and goes on in a fork."""
+    return hashlib.sha256(_GUEST.encode()).hexdigest()
 
 
 CHECKOUT = Path(__file__).resolve().parent.parent
@@ -623,6 +629,27 @@ def _copy_disk(source: Path, dest: Path, *, reflink: str) -> None:
         raise RuntimeError(f"could not copy {source}: {r.stderr.strip()}")
 
 
+def free_zeros(path: Path) -> None:
+    """Free the blocks of *path* that hold only zeros: of a guest's RAM,
+    those are most.  QEMUs may have it mapped, and read the same."""
+    if is_macos():
+        return
+    try:
+        mode = path.stat().st_mode & 0o777
+        path.chmod(0o600)
+        try:
+            subprocess.run(
+                ["fallocate", "--dig-holes", str(path)],
+                capture_output=True,
+                timeout=120,
+                check=True,
+            )
+        finally:
+            path.chmod(mode)
+    except (OSError, subprocess.SubprocessError) as e:
+        print(f"The zeros in {path} stay on disk: {e}", file=sys.stderr)
+
+
 def _check_layout(vm: VMInfo) -> None:
     if vm.backend:
         raise ValueError(f"{vm.name}: a WHPX VM cannot be forked")
@@ -885,7 +912,7 @@ class Template:
                         _overlay(disk, backing / _disk(i), "raw")
 
             ram = {
-                vm.name: stack.enter_context(_shared_ram(vm))
+                vm.name: stack.enter_context(memory_file(vm))
                 for vm in vms
                 if _fills_ram(vm)
             }
@@ -959,7 +986,7 @@ def _fills_ram(vm: VMInfo) -> bool:
 
 
 @contextlib.contextmanager
-def _shared_ram(vm: VMInfo) -> Iterator[Path]:
+def memory_file(vm: VMInfo) -> Iterator[Path]:
     """An empty memory file for *vm*'s RAM.  QEMU opens it by this path and
     keeps it, so nothing is left behind when the VM ends."""
     # Some Python builds have no os.memfd_create.
@@ -967,6 +994,9 @@ def _shared_ram(vm: VMInfo) -> Iterator[Path]:
     fd = libc.memfd_create(f"ltvm-{vm.name}".encode(), MFD_CLOEXEC)
     if fd < 0:
         raise OSError(ctypes.get_errno(), "memfd_create failed")
+    # Once `sudo ltvm` goes on as its user, the kernel would keep that
+    # user's QEMU and cp from this process's files in /proc.
+    libc.prctl(PR_SET_DUMPABLE, 1, 0, 0, 0)
     try:
         os.ftruncate(fd, vm.mem << 20)
         yield Path(f"/proc/{os.getpid()}/fd/{fd}")
@@ -1004,19 +1034,18 @@ def _save_devices(vm: VMInfo, directory: Path) -> None:
     )
 
 
-def freeze_node(vm: VMInfo, source: Path, ssh_timeout: int) -> None:
-    """Wait for *vm*, which booted with its RAM in the directory *source*,
-    and keep there what fork_nodes() starts it and its like from.  Its QEMU
-    ends."""
-    from .vm_net import provision_vm_ssh
-
-    provision_vm_ssh(vm, ssh_timeout)
+def freeze_node(vm: VMInfo, source: Path, ram: Path) -> None:
+    """Keep what fork_nodes() starts *vm* and its like from in the directory
+    *source*.  It booted with its RAM in *ram*, and its QEMU ends."""
     _quiesce(vm)
     mem_snapshot_qmp.pause_all([vm])
     _save_devices(vm, source)
     qemu_run.kill_qemu(vm)
-    # Only now has QEMU closed the root and RAM files.
-    vm.overlay_path.rename(source / ROOT)
+    # Only now has QEMU closed the root and RAM files.  The VM keeps its own:
+    # a create that is killed here must leave one that can boot.
+    _copy_disk(vm.overlay_path, source / ROOT, reflink="auto")
+    # Most of the RAM is zero, which takes no room in the copy.
+    _copy_disk(ram, source / RAM, reflink="never")
 
 
 def fork_nodes(groups: dict[Path, list[VMInfo]], wait: int) -> None:
@@ -1097,7 +1126,7 @@ def freeze(
                 {
                     k: v
                     for k, v in asdict(vm).items()
-                    if k not in ("timewarp", "lustre")
+                    if k not in ("timewarp", "lustre", "resumes")
                 }
                 for vm in vms
             ],
@@ -1121,6 +1150,7 @@ def freeze(
         published = True
         # The cache write lock covers publication until the source RAM is closed.
         _parallel(vms, qemu_run.kill_qemu)
+        _parallel(vms, lambda vm: free_zeros(final / vm.name / RAM))
     except BaseException:
         try:
             if quiescing:

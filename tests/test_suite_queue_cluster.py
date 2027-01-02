@@ -371,7 +371,7 @@ class TestClusterOps:
         assert "--require-new" not in argv
         assert ops.create("co1-single", "single", source)
         single = calls.pop()[1]
-        assert "--no-fork" not in single
+        assert ("--no-fork" in single) == (source is None)
         assert "--require-new" in single
         assert "--require-new" not in ops.create_argv("co1-single")
 

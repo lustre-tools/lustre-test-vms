@@ -400,9 +400,7 @@ class Ops:
             if not is_macos():
                 argv += ["--no-ksm", "--page-reporting"]
             env[vm_fork.SOURCE_NODES] = str(fork_source)
-        elif self.is_cluster(shape) and (
-            not self.cfg.get("fork") or self.cfg.get("snapshots")
-        ):
+        elif not self.cfg.get("fork") or self.cfg.get("snapshots"):
             argv.append("--no-fork")
         return self._ltvm(name, argv, self.create_timeout(shape), env)
 

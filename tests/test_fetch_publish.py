@@ -918,6 +918,7 @@ class TestCmdFetch:
             patch.object(cfg, "ARTIFACTS_DIR", out),
             patch.object(cli_mod, "_gh_api", return_value={"assets": []}),
             patch.object(cli_mod, "fetch_target") as ft,
+            patch("ltvm_pkg.vm_create.save_default_boot") as save,
         ):
             args = _ns(
                 target="rocky9",
@@ -935,6 +936,8 @@ class TestCmdFetch:
         assert rc == EXIT_OK
         assert not ft.called
         assert "Already up to date" in capsys.readouterr().out
+        # It may be from before boots were saved.
+        save.assert_called_once_with("rocky9", "x86_64", "base", None)
 
     def _same_tag_republished(
         self, tmp_targets: Path, replace: bool
