@@ -24,6 +24,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, redirect_stdout, suppress
 from functools import partial
 from pathlib import Path
@@ -79,8 +80,8 @@ from .vm_net import (
     _real_user_ssh_dir,
     alloc_ip,
     alloc_vm_addresses,
-    likely_addresses,
     nic_network_problem,
+    probe_addresses,
     provision_vm_ssh,
     register_ssh_name,
     run_ssh,
@@ -999,16 +1000,15 @@ def _private_nics(nics: list[NicSpec]) -> tuple[int, ...]:
 def _probe_addresses(vms: Sequence[VMInfo]) -> None:
     """Look at once whether the addresses that _create_addresses() will
     give each of *vms* are free, which takes it a second for each."""
-    bridge_addresses.probe(
-        [
-            ip
-            for vm in vms
-            if not vm.fork_ram
-            for ip in likely_addresses(
+
+    def probe(vm: VMInfo) -> None:
+        if not vm.fork_ram:
+            probe_addresses(
                 vm.name, 1 + len(vm.nics), None, _private_nics(vm.nics)
             )
-        ]
-    )
+
+    with ThreadPoolExecutor(max_workers=len(vms)) as pool:
+        list(pool.map(probe, vms))
 
 
 def _resolve_os_and_kernel(
@@ -1915,8 +1915,6 @@ def _sync_guests(vms: list[VMInfo]) -> None:
     empty or missing after the next start.  Best effort, in parallel; a
     guest that cannot be reached is stopped anyway, with a warning.
     """
-    from concurrent.futures import ThreadPoolExecutor
-
     live = [vm for vm in vms if is_running(vm) and not vm_power.is_off(vm)]
     if not live:
         return

@@ -301,6 +301,38 @@ class TestAllocIp:
             assert ips == [alice.ip]
         assert not list((shared / ".fcbr0-addresses").iterdir())
 
+    def test_a_vm_made_again_has_its_address_at_once(
+        self, tmp_vmdir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """For a minute after a destroy the host's neighbor table still
+        has the VM's own MACs, and its create took another address, after
+        up to three seconds of looking."""
+        with vm_net.alloc_ip("alice", 2) as ips:
+            before = ips
+        looked: list[str] = []
+
+        def answers(ip: str, own: frozenset[str]) -> bool:
+            looked.append(ip)
+            return not gone <= own
+
+        monkeypatch.setattr(bridge_addresses, "HOST_STATE", tmp_vmdir)
+        monkeypatch.setattr(bridge_addresses, "enabled", lambda: True)
+        monkeypatch.setattr(bridge_addresses, "_booting_addresses", set)
+        monkeypatch.setattr(bridge_addresses, "_answers", answers)
+        gone = {
+            vm_net.mac_for_name("alice").lower(),
+            vm_net.extra_mac_for_name("alice", 1).lower(),
+        }
+        with vm_net.alloc_ip("alice", 2) as ips:
+            assert ips == before
+        assert sorted(looked) == sorted(before)
+        # To any other VM, the address is taken while they are there.
+        with (
+            pytest.raises(SystemExit),
+            vm_net.alloc_ip("bob", explicit_ip=before[0]),
+        ):
+            pytest.fail("bob took an address that alice's MAC answers at")
+
     def test_bridge_skips_an_answering_legacy_address(
         self, tmp_vmdir: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

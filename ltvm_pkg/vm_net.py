@@ -470,15 +470,24 @@ def _candidates(name: str, subnet: str) -> Iterator[str]:
         yield f"{subnet}.{(first + delta) % 244 + 10}"
 
 
-def likely_addresses(
+def macs_for_name(name: str, count: int) -> frozenset[str]:
+    """The MACs of a VM *name* with *count* NICs, which were those of an
+    earlier VM of the name too: the host's neighbor table still has them
+    after a destroy, and an address with one of them is free for this VM."""
+    extra = (extra_mac_for_name(name, idx) for idx in range(1, count))
+    return frozenset(mac.lower() for mac in (mac_for_name(name), *extra))
+
+
+def probe_addresses(
     name: str,
     count: int,
     explicit_ip: str | None,
     private_nics: tuple[int, ...] = (),
-) -> list[str]:
-    """What alloc_ip() will take, unless another create gets there first."""
+) -> None:
+    """Look whether the addresses are free that alloc_ip() will take,
+    unless another create gets there first."""
     used = _used_ips_by_net(name)
-    return [
+    addresses = [
         next(
             (
                 ip
@@ -492,6 +501,7 @@ def likely_addresses(
         for idx in range(count)
         if idx not in private_nics
     ]
+    bridge_addresses.probe(addresses, macs_for_name(name, count))
 
 
 @contextmanager
@@ -526,12 +536,11 @@ def alloc_ip(
     """
     if count < 1:
         raise ValueError(f"alloc_ip count must be >= 1, got {count}")
-    bridge_addresses.probe(
-        likely_addresses(name, count, explicit_ip, private_nics)
-    )
+    probe_addresses(name, count, explicit_ip, private_nics)
+    info = vm_state.SOCKETS / f"{name}.info"
     with (
         _ip_alloc_lock(),
-        bridge_addresses.reserve(vm_state.SOCKETS / f"{name}.info") as bridge,
+        bridge_addresses.reserve(info, macs_for_name(name, count)) as bridge,
     ):
         used = _used_ips_by_net(name)
         ips: list[str] = []
