@@ -27,6 +27,7 @@ from ltvm_pkg import (
     mount_check,
     real_nids,
     remote_host,
+    suite_run,
     vm_claim,
     vm_power,
 )
@@ -49,7 +50,7 @@ from tests.fake_guests import Guests, command, install
 from tests.host_marks import needs_gnu_sed
 from tests.test_parser_coverage import ltvm
 
-_REQUIRE_UP = lustre_mount._require_up
+_REQUIRE_UP = lustre_mount.require_up
 _LEAVE_UNMOUNTED = lustre_mount._leave_unmounted
 _WATCH_RUN = lustre_mount._NodeWatch.run
 _WATCH_RUN_ALL = lustre_mount._NodeWatch.run_all
@@ -455,7 +456,7 @@ class TestTheNodesAreUp:
         self.state = {"co1-cli": "up", "co1-cli2": "up", "co1-mds": "up"}
         self.state |= {"co1-oss": "up", "one-a": "up", "v": "up"}
         self.off: set[str] = set()
-        monkeypatch.setattr(lustre_mount, "_require_up", _REQUIRE_UP)
+        monkeypatch.setattr(lustre_mount, "require_up", _REQUIRE_UP)
         monkeypatch.setattr(lustre_mount, "_node_state", self.state.get)
         monkeypatch.setattr(vm_power, "is_off", lambda vm: vm.name in self.off)
         yield
@@ -599,6 +600,38 @@ def test_a_clusters_node_takes_all_of_it(
         assert command(*argv) == EXIT_ERROR
     assert "co1's targets moved" in capsys.readouterr().err
     assert not guests.sent
+
+
+@pytest.mark.parametrize(
+    ("argv", "runs_on"),
+    [
+        (["llmount", "v"], "v"),
+        (["cluster", "llmount", "co1"], "co1-cli"),
+        # On the whole cluster, from a node that the mount does not name.
+        (["llmount", "co1-mds"], "co1-cli"),
+    ],
+)
+def test_not_while_a_suite_runs(
+    guests: Guests,
+    argv: list[str],
+    runs_on: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The suite's start has let go of the nodes, and auster may still be
+    formatting."""
+    check = suite_run.active_run_check()
+    says = "a suite is running on this VM: sanity-1"
+    busy = subprocess.CompletedProcess([], 125, "", says)
+    guests.instead = lambda name, cmd: (
+        busy if name == runs_on and cmd.startswith(check) else None
+    )
+    with patch.object(lustre_mount, "_node_state", lambda name: "up"):
+        assert command(*argv) == EXIT_ERROR
+    err = capsys.readouterr().err
+    assert says in err and "Failed to" not in err
+    assert not guests.ran
+    # Nothing else is sent to a node before that is known.
+    assert {cmd.startswith(check) for _, cmd, _ in guests.sent} == {True}
 
 
 # === the time limit ===

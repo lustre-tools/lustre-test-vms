@@ -395,7 +395,7 @@ def _deploy_busy(
     return DeployInProgress(
         f"{vm} is busy: {'an' if theirs[0] in 'aeiou' else 'a'} {theirs} "
         f"of it is running{who}; let it finish "
-        f"(or stop it), then {doing} it again"
+        f"(or stop it), then try again"
     )
 
 
@@ -424,6 +424,7 @@ _DOINGS = (
     "power",
     "mount",
     "unmount",
+    "suite start",
 )
 
 # VMs whose deploy lock this process holds through deploy_locks(): a

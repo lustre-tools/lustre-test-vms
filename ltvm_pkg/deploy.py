@@ -1389,6 +1389,8 @@ def configure_test_disks(
         raise SshTimeout(ip, script, e.timeout, e.output, e.stderr) from None
     if r.returncode == 255:
         raise SshFailed(ip, r)
+    if r.returncode == 125:  # *before* refused, as for a suite that runs
+        raise RuntimeError(r.stderr.strip())
     if r.returncode != 0:
         raise RuntimeError(
             f"Failed to configure test disks in {testdir}/cfg/local.sh: "

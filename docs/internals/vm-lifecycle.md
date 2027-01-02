@@ -73,8 +73,8 @@ racing on `/etc/ld.so.cache~`, each run failing on the nodes the other
 finished first.
 
 Snapshot and restore (of memory or of the root disk), `start`, `stop`,
-`reimage`, `set`, `power` and a `create` that starts a VM that is there
-take the same lock (`doing=` names which, one of `_DOINGS`,
+`reimage`, `set`, `power`, the start of a suite and a `create` that
+starts a VM that is there take the same lock (`doing=` names which, one of `_DOINGS`,
 written after the pid, for the refusal), so none runs on a VM another
 has in hand.  A cluster deploy holds its
 nodes' locks with `deploy_locks()` from their deploys until the cluster

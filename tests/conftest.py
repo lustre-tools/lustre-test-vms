@@ -1260,7 +1260,7 @@ def _fake_nodes_are_up() -> object:
     tests/test_lustre_mount.py covers both.
     """
     with (
-        patch("ltvm_pkg.lustre_mount._require_up", new=_returns()),
+        patch("ltvm_pkg.lustre_mount.require_up", new=_returns()),
         patch("ltvm_pkg.lustre_mount._leave_unmounted", new=_returns()),
     ):
         yield

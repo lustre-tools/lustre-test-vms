@@ -103,6 +103,10 @@ snapshot or another deploy cannot start in the middle.  Anything that has
 to begin before such work and end after it goes there.  The build is
 outside: it runs on the host and needs nothing of the nodes.
 
+A suite's start (`suite_run.start`) takes the same locks, but the suite
+runs on in the guest without them.  So a mount also asks the guests whether
+one runs there (`_suite_check`), and is refused if so.
+
 `llmount` of a VM that is a node of a cluster mounts the whole cluster, as
 its cfg/local.sh names every node.  It warns and names the cluster's
 command (`warn_of_cluster`), which is the better one: llmount.sh run on a

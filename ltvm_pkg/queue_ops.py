@@ -918,7 +918,7 @@ class Ops:
             nodes = self._t(name).nodes
         except (Unreachable, RuntimeError, ValueError):
             return [name]
-        return suite_run.nodes_down(nodes, confirmed=True)
+        return suite_run.nodes_down(nodes)
 
     def remove_run(self, vm: str, run_id: str) -> None:
         """Delete a run's directory in the guest; one that stays only
